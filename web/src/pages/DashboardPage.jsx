@@ -1,4 +1,4 @@
-import { useEffect, useState, useRef } from 'react';
+import { useEffect, useState, useRef, useMemo } from 'react';
 import { useNavigate, useLocation } from 'react-router-dom';
 import { getMe, logout } from '../api/auth';
 import { getMyForms, deleteForm, getForm, getFormSubmissions, exportSubmissions } from '../api/forms';
@@ -41,6 +41,76 @@ function plainLabel(html, fallback = 'Pertanyaan tanpa judul') {
   return t || fallback;
 }
 
+function truncateText(str, maxLen = 55) {
+  if (!str) return '';
+  if (str.length <= maxLen) return str;
+  return str.substring(0, maxLen).trim() + '…';
+}
+
+// Bilingual label: DB/seed Inggris (Blank/Attendance/Exam Form) tampil Indonesia,
+// tapi klik tetap pakai template.id asli agar isi questions ke-load.
+function getTemplateDisplay(tpl) {
+  const lower = (tpl?.title || '').toLowerCase();
+  if (lower.includes('blank') || lower.includes('kosong')) {
+    return { title: 'Form Kosong', subtitle: 'Mulai dari kosong' };
+  }
+  if (lower.includes('attendance') || lower.includes('kehadiran') || lower.includes('hadir') || lower.includes('absen')) {
+    return { title: 'Form Kehadiran', subtitle: 'Pelacakan acara atau kelas' };
+  }
+  if (lower.includes('exam') || lower.includes('ujian')) {
+    return { title: 'Form Ujian', subtitle: 'Penilaian & Kuis' };
+  }
+  return { title: tpl?.title || '', subtitle: tpl?.description || '' };
+}
+
+// Helper: ambil nilai jawaban responden untuk suatu pertanyaan (question_id)
+function getRespondentAnswerValue(sub, questionId) {
+  if (!sub || !sub.answers || !Array.isArray(sub.answers) || !questionId) return '';
+  const qIdStr = String(questionId);
+  const ans = sub.answers.find((a) => String(a.question_id) === qIdStr);
+  if (!ans) return '';
+  if (ans.answer_options && Array.isArray(ans.answer_options) && ans.answer_options.length > 0) {
+    return ans.answer_options.map((opt) => stripHtml(opt)).filter(Boolean).join(', ');
+  }
+  if (ans.answer_text) {
+    return stripHtml(ans.answer_text).trim();
+  }
+  if (ans.file_url) {
+    return 'File terlampir';
+  }
+  return '';
+}
+
+function getRespondentDisplayName(sub) {
+  if (sub?.user?.full_name && sub.user.full_name !== 'Responden (User)') {
+    return sub.user.full_name;
+  }
+  if (sub?.answers && Array.isArray(sub.answers)) {
+    for (const ans of sub.answers) {
+      const qLabel = plainLabel(ans.question?.label || '').toLowerCase();
+      if (qLabel.includes('nama') || qLabel.includes('name')) {
+        const val = getRespondentAnswerValue(sub, ans.question_id);
+        if (val) return val;
+      }
+    }
+  }
+  return sub?.user?.full_name || 'Responden (User)';
+}
+
+function getRespondentDisplayEmail(sub) {
+  if (sub?.user?.email) return sub.user.email;
+  if (sub?.answers && Array.isArray(sub.answers)) {
+    for (const ans of sub.answers) {
+      const qLabel = plainLabel(ans.question?.label || '').toLowerCase();
+      if (qLabel.includes('email') || qLabel.includes('e-mail')) {
+        const val = getRespondentAnswerValue(sub, ans.question_id);
+        if (val) return val;
+      }
+    }
+  }
+  return '-';
+}
+
 function splitSections(questions) {
   const sorted = [...(questions || [])].sort((a, b) => (a.order_index ?? 0) - (b.order_index ?? 0));
   const sections = [];
@@ -77,14 +147,66 @@ function getCardGradient(str = '') {
   return gradients[Math.abs(hash) % gradients.length];
 }
 
-export default function DashboardPage() {
+const TAB_TO_PATH = {
+  dashboard: '/dashboard',
+  template: '/dashboard/templat',
+  history: '/dashboard/riwayat',
+  activity: '/dashboard/aktivitas',
+};
+
+// Skeleton tampil minimal 2 detik agar tidak kedip saat fetch cepat.
+// Kalau fetch lebih lama dari itu, skeleton ikut selama fetch (tidak dipotong).
+const MIN_SKELETON_MS = 2000;
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+async function withMinSkeleton(startTime, minMs = MIN_SKELETON_MS) {
+  const elapsed = Date.now() - startTime;
+  if (elapsed < minMs) await sleep(minMs - elapsed);
+}
+
+// Skeleton grid kartu (dasbor / riwayat / templat): tiru preview 135px + 2 baris teks
+function SkelCards({ count = 6, gridClass = 'history-card-grid', label = 'Memuat data...' }) {
+  return (
+    <div className={gridClass} role="status" aria-label={label} aria-busy="true">
+      <span style={{ position: 'absolute', width: 1, height: 1, overflow: 'hidden', clip: 'rect(0 0 0 0)' }}>{label}</span>
+      {Array.from({ length: count }).map((_, i) => (
+        <div key={i} className="skel-card" aria-hidden="true">
+          <div className="skel-card-preview" />
+          <div className="skel-card-body">
+            <div className="skel skel-line title" />
+            <div className="skel skel-line short" />
+          </div>
+        </div>
+      ))}
+    </div>
+  );
+}
+
+// Skeleton baris tabel (hasil responden): 5 baris x 4 kolom
+function SkelTableRows({ rows = 5 }) {
+  return (
+    <div role="status" aria-label="Memuat daftar responden" aria-busy="true">
+      {Array.from({ length: rows }).map((_, i) => (
+        <div key={i} className="skel-table-row" aria-hidden="true">
+          <div className="skel" />
+          <div className="skel" />
+          <div className="skel" />
+          <div className="skel" />
+        </div>
+      ))}
+    </div>
+  );
+}
+
+export default function DashboardPage({ initialTab = 'dashboard' }) {
   const navigate = useNavigate();
   const location = useLocation();
   const [user, setUser] = useState(null);
   const [loading, setLoading] = useState(true);
-  const [activeNav, setActiveNav] = useState('dashboard');
+  const [activeNav, setActiveNav] = useState(initialTab);
   const [searchQuery, setSearchQuery] = useState('');
   const [templates, setTemplates] = useState([]);
+  const [templatesLoading, setTemplatesLoading] = useState(false);
+  const [templatesError, setTemplatesError] = useState(null);
   const [recentForms, setRecentForms] = useState([]);
   const [allForms, setAllForms] = useState([]);
   const [contextMenu, setContextMenu] = useState(null); // { type: 'form'|'template', id }
@@ -100,8 +222,19 @@ export default function DashboardPage() {
   const [exporting, setExporting] = useState(false);
 
   // Filters & Selected Respondent
-  const [statusFilter, setStatusFilter] = useState('all'); // 'all' | 'completed' | 'process'
+  const [statusFilter, setStatusFilter] = useState('all'); // 'all' | 'completed' | 'process' | 'cheated'
   const [respondentSearch, setRespondentSearch] = useState('');
+  // Debounce search riwayat 200ms: input tetap responsif, filter berat jalan setelah user berhenti mengetik
+  const [debouncedRespondentSearch, setDebouncedRespondentSearch] = useState('');
+  useEffect(() => {
+    const t = setTimeout(() => setDebouncedRespondentSearch(respondentSearch), 200);
+    return () => clearTimeout(t);
+  }, [respondentSearch]);
+  const [filterQuestionId, setFilterQuestionId] = useState('');
+  const [filterAnswerValue, setFilterAnswerValue] = useState('');
+  const [sortBy, setSortBy] = useState('newest'); // 'newest' | 'oldest' | 'highest_score' | 'lowest_score' | 'name_asc' | 'name_desc'
+  const [currentPage, setCurrentPage] = useState(1);
+  const itemsPerPage = 15;
   const [selectedRespondent, setSelectedRespondent] = useState(null);
   const [confirmDeleteForm, setConfirmDeleteForm] = useState(null); // objek form yang mau dihapus
   const [confirmDeleteSubmission, setConfirmDeleteSubmission] = useState(false);
@@ -116,6 +249,7 @@ export default function DashboardPage() {
   const [activityResultLoading, setActivityResultLoading] = useState(false);
   const [activityDetailSub, setActivityDetailSub] = useState(null); // submission yang sedang dilihat detail/bukti
   const [activityViewMode, setActivityViewMode] = useState('grid'); // 'grid' | 'table'
+  const [activityAnswerFilter, setActivityAnswerFilter] = useState('all'); // 'all' | 'correct' | 'wrong' | 'ungraded'
 
   const token = getValidToken();
   const [drawerOpen, setDrawerOpen] = useState(false);
@@ -136,21 +270,34 @@ export default function DashboardPage() {
   const fetchTemplates = async () => {
     const t = getValidToken();
     if (!t) return;
+    const startedAt = Date.now();
+    setTemplatesLoading(true);
+    setTemplatesError(null);
     try {
       const tpls = await getTemplates(t);
-      setTemplates(tpls);
-    } catch {
-      // diamkan, biar tidak blokir dashboard
+      setTemplates(Array.isArray(tpls) ? tpls : []);
+    } catch (err) {
+      setTemplatesError(err?.message || 'Gagal memuat template');
+    } finally {
+      await withMinSkeleton(startedAt);
+      setTemplatesLoading(false);
     }
   };
 
   useEffect(() => {
     const t = getValidToken();
     if (!t) return;
+    const startedAt = Date.now();
     Promise.all([
       getMe(t),
       getMyForms(t).catch(() => []),
-      getTemplates(t).catch(() => []),
+      getTemplates(t).then((tpls) => {
+        setTemplatesError(null);
+        return tpls;
+      }).catch((err) => {
+        setTemplatesError(err?.message || 'Gagal memuat template');
+        return [];
+      }),
     ])
       .then(([userData, forms, tpls]) => {
         setUser(userData);
@@ -162,19 +309,49 @@ export default function DashboardPage() {
       .catch(() => {
         logout();
       })
-      .finally(() => setLoading(false));
+      .finally(() => {
+        withMinSkeleton(startedAt).then(() => setLoading(false));
+      });
   }, [navigate]);
 
-  // FIX: auto-load template langsung tanpa F5 — handle pending + autoOpen + back reload
+  // Sinkron tab aktif dengan route (/dashboard, /dashboard/templat, dst.)
+  // + redirect otomatis untuk link lama navigate('/dashboard', { state: { activeNav } })
   useEffect(() => {
-    if (location.state?.activeNav) {
-      setActiveNav(location.state.activeNav);
-      window.history.replaceState({}, document.title);
-    } else if (location.state?.autoOpenTemplate || location.state?.reloadTemplates) {
-      setActiveNav('template');
-      window.history.replaceState({}, document.title);
+    if (initialTab && initialTab !== activeNav) {
+      // eslint-disable-next-line react-hooks/set-state-in-effect
+      setActiveNav(initialTab);
+      setHistorySubView('list');
+      setActivityResult(null);
+      setActivityDetailSub(null);
     }
-  }, [location.state]);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [initialTab]);
+
+  // FIX: auto-load template langsung tanpa F5 — handle pending + autoOpen + back reload
+  // Kompatibel link lama: redirect ke route nested yang rapi.
+  useEffect(() => {
+    const st = location.state;
+    if (st?.activeNav && st.activeNav !== initialTab) {
+      const target = TAB_TO_PATH[st.activeNav];
+      window.history.replaceState({}, document.title);
+      if (target) {
+        navigate(target, { replace: true });
+        return;
+      }
+      // eslint-disable-next-line react-hooks/set-state-in-effect
+      setActiveNav(st.activeNav);
+      window.history.replaceState({}, document.title);
+    } else if (st?.autoOpenTemplate || st?.reloadTemplates) {
+      window.history.replaceState({}, document.title);
+      if (initialTab !== 'template') {
+        navigate(TAB_TO_PATH.template, { replace: true });
+      } else {
+        // eslint-disable-next-line react-hooks/set-state-in-effect
+        setActiveNav('template');
+      }
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [location.state, initialTab]);
 
   // FIX: load template hanya saat tab Template dibuka (tidak saat refresh dashboard)
   // Juga cek pending template dari FormBuilder agar langsung muncul di "Template Saya" tanpa F5.
@@ -217,7 +394,9 @@ export default function DashboardPage() {
     if (location.state?.newTemplate) {
       const nt = location.state.newTemplate;
       setTemplates((prev) => (prev.some((t) => t.id === nt.id) ? prev : [...prev, nt]));
-      if (location.state?.autoOpenTemplate) setActiveNav('template');
+      if (location.state?.autoOpenTemplate && initialTab !== 'template') {
+        navigate(TAB_TO_PATH.template, { replace: true });
+      }
     }
   }, []);
 
@@ -265,6 +444,7 @@ export default function DashboardPage() {
   // Fetch Aktivitas Saya ketika tab dibuka
   const fetchMyActivity = async () => {
     if (!token) return;
+    const startedAt = Date.now();
     setActivityLoading(true);
     try {
       const data = await getMySubmissions(token);
@@ -274,6 +454,7 @@ export default function DashboardPage() {
     } catch (err) {
       showToast(err.message || 'Gagal memuat Aktivitas Saya', true);
     } finally {
+      await withMinSkeleton(startedAt);
       setActivityLoading(false);
     }
   };
@@ -373,10 +554,14 @@ export default function DashboardPage() {
   const handleOpenResultsPage = async (form) => {
     setSelectedFormForResults(form);
     setHistorySubView('results');
+    const startedAt = Date.now();
     setResultsLoading(true);
     setSelectedRespondent(null);
     setRespondentSearch('');
     setStatusFilter('all');
+    setFilterAnswerValue('');
+    setSortBy('newest');
+    setCurrentPage(1);
 
     try {
       const [detail, subs] = await Promise.all([
@@ -384,6 +569,16 @@ export default function DashboardPage() {
         getFormSubmissions(token, form.id),
       ]);
       setFormDetail(detail);
+
+      // Auto-detect pertanyaan kelas/jurusan/rombel jika ada, agar guru langsung mudah filter
+      const classQ = (detail?.questions || []).find(
+        (q) => q.type !== 'page_break' && /kelas|class|rombel|jurusan/i.test(plainLabel(q.label))
+      );
+      if (classQ) {
+        setFilterQuestionId(String(classQ.id));
+      } else {
+        setFilterQuestionId('');
+      }
 
       // Calculate Quiz scoring and duration for each submission
       const processedSubs = subs.map((sub) => {
@@ -438,6 +633,7 @@ export default function DashboardPage() {
     } catch (err) {
       showToast(err.message || 'Gagal memuat hasil respons', true);
     } finally {
+      await withMinSkeleton(startedAt);
       setResultsLoading(false);
     }
   };
@@ -537,45 +733,178 @@ export default function DashboardPage() {
     : systemTemplates;
   const filteredRecentForms = q ? filteredForms.slice(0, 6) : recentForms;
   const filteredTemplates = q
-    ? templates.filter(
-      (t) => t.title.toLowerCase().includes(q) || (t.description && t.description.toLowerCase().includes(q))
-    )
+    ? templates.filter((t) => matchesTemplateQuery(t, q))
     : templates;
 
-  // Filter respondents by search & status
-  const filteredRespondents = submissionsList.filter((sub) => {
-    const name = sub.user?.full_name || 'Responden (User)';
-    const email = sub.user?.email || '';
-    const matchesSearch =
-      name.toLowerCase().includes(respondentSearch.toLowerCase()) ||
-      email.toLowerCase().includes(respondentSearch.toLowerCase());
+  // Daftar pertanyaan riil formulir (di luar header page_break)
+  const realQuestions = useMemo(() => {
+    return (formDetail?.questions || [])
+      .filter((q) => q.type !== 'page_break')
+      .sort((a, b) => (a.order_index ?? 0) - (b.order_index ?? 0));
+  }, [formDetail]);
 
-    if (!matchesSearch) return false;
-    if (statusFilter === 'completed') return sub.isCompleted && !sub.is_cheated;
-    if (statusFilter === 'process') return !sub.isCompleted && !sub.is_cheated;
-    if (statusFilter === 'cheated') return !!sub.is_cheated;
-    return true;
-  });
+  const selectedQuestion = useMemo(() => {
+    if (!filterQuestionId) return null;
+    return realQuestions.find((q) => String(q.id) === String(filterQuestionId)) || null;
+  }, [filterQuestionId, realQuestions]);
+
+  // Daftar opsi jawaban unik untuk pertanyaan yang dipilih (mis. nama-nama kelas)
+  const availableAnswerValues = useMemo(() => {
+    if (!filterQuestionId) return [];
+    const set = new Set();
+    submissionsList.forEach((sub) => {
+      const val = getRespondentAnswerValue(sub, filterQuestionId);
+      if (val) set.add(val);
+    });
+    return Array.from(set).sort((a, b) => a.localeCompare(b, undefined, { numeric: true, sensitivity: 'base' }));
+  }, [filterQuestionId, submissionsList]);
+
+  // Filter & sortir responden
+  const filteredRespondents = useMemo(() => {
+    const qSearch = debouncedRespondentSearch.trim().toLowerCase();
+
+    let result = submissionsList.filter((sub) => {
+      const name = getRespondentDisplayName(sub);
+      const email = getRespondentDisplayEmail(sub);
+
+      // Pencarian: nama, email, atau isi jawaban
+      if (qSearch) {
+        const matchNameEmail = name.toLowerCase().includes(qSearch) || email.toLowerCase().includes(qSearch);
+        let matchAnswer = false;
+        if (!matchNameEmail && sub.answers && Array.isArray(sub.answers)) {
+          matchAnswer = sub.answers.some((ans) => {
+            if (ans.answer_text && stripHtml(ans.answer_text).toLowerCase().includes(qSearch)) return true;
+            if (ans.answer_options && Array.isArray(ans.answer_options)) {
+              return ans.answer_options.some((opt) => stripHtml(opt).toLowerCase().includes(qSearch));
+            }
+            return false;
+          });
+        }
+        if (!matchNameEmail && !matchAnswer) return false;
+      }
+
+      // Filter status
+      if (statusFilter === 'completed' && (!sub.isCompleted || sub.is_cheated)) return false;
+      if (statusFilter === 'process' && (sub.isCompleted || sub.is_cheated)) return false;
+      if (statusFilter === 'cheated' && !sub.is_cheated) return false;
+
+      // Filter berdasarkan soal & jawaban spesifik (mis. Kelas tertentu)
+      if (filterQuestionId && filterAnswerValue) {
+        const ansVal = getRespondentAnswerValue(sub, filterQuestionId);
+        if (ansVal.toLowerCase() !== filterAnswerValue.toLowerCase()) return false;
+      }
+
+      return true;
+    });
+
+    // Pengurutan (sorting)
+    result = [...result].sort((a, b) => {
+      const nameA = getRespondentDisplayName(a).toLowerCase();
+      const nameB = getRespondentDisplayName(b).toLowerCase();
+      const timeA = parseServerTime(a.submitted_at || a.started_at).getTime();
+      const timeB = parseServerTime(b.submitted_at || b.started_at).getTime();
+      const scoreA = a.scorePercent ?? -1;
+      const scoreB = b.scorePercent ?? -1;
+
+      switch (sortBy) {
+        case 'oldest':
+          return timeA - timeB;
+        case 'highest_score':
+          return scoreB - scoreA;
+        case 'lowest_score':
+          return scoreA - scoreB;
+        case 'name_asc':
+          return nameA.localeCompare(nameB);
+        case 'name_desc':
+          return nameB.localeCompare(nameA);
+        case 'newest':
+        default:
+          return timeB - timeA;
+      }
+    });
+
+    return result;
+  }, [submissionsList, debouncedRespondentSearch, statusFilter, filterQuestionId, filterAnswerValue, sortBy]);
+
+  const hasActiveFilters = Boolean(
+    debouncedRespondentSearch.trim() ||
+    statusFilter !== 'all' ||
+    filterQuestionId ||
+    filterAnswerValue ||
+    sortBy !== 'newest'
+  );
+
+  const resetAllFilters = () => {
+    setRespondentSearch('');
+    setStatusFilter('all');
+    setFilterQuestionId('');
+    setFilterAnswerValue('');
+    setSortBy('newest');
+    setCurrentPage(1);
+  };
+
+  // Scroll UX riwayat: saat ganti halaman, kembalikan ke atas tabel (hormati reduced-motion)
+  const scrollRiwayatTableTop = () => {
+    const reduceMotion = window.matchMedia?.('(prefers-reduced-motion: reduce)').matches;
+    requestAnimationFrame(() => {
+      document.querySelector('.table-card-container')?.scrollIntoView({
+        behavior: reduceMotion ? 'auto' : 'smooth',
+        block: 'start',
+      });
+    });
+  };
+
+  // Paginasi client-side
+  const totalFilteredCount = filteredRespondents.length;
+  const totalPages = Math.max(1, Math.ceil(totalFilteredCount / itemsPerPage));
+  const safeCurrentPage = Math.min(Math.max(1, currentPage), totalPages);
+  const startIndex = (safeCurrentPage - 1) * itemsPerPage;
+  const endIndex = Math.min(startIndex + itemsPerPage, totalFilteredCount);
+  const paginatedRespondents = filteredRespondents.slice(startIndex, endIndex);
 
   // Calculate Overall Stats for View 1
   const totalRespondents = submissionsList.length;
   const scoredSubs = submissionsList.filter((s) => s.scorePercent !== null);
-  const avgScore =
-    scoredSubs.length > 0
-      ? Math.round(scoredSubs.reduce((acc, curr) => acc + curr.scorePercent, 0) / scoredSubs.length)
-      : null;
-
-  const completedSubs = submissionsList.filter((s) => s.isCompleted);
-  const avgDuration =
-    completedSubs.length > 0
-      ? Math.round(completedSubs.reduce((acc, curr) => acc + curr.durationMinutes, 0) / completedSubs.length)
-      : 0;
 
   if (loading) {
     return (
-      <div className="db-loading">
-        <div className="db-spinner" />
-        <p>Memuat dashboard...</p>
+      <div className="db-root">
+        <aside className="db-sidebar">
+          <div className="db-logo">
+            <div className="db-logo-icon">
+              <img src={logoForm4x} alt="Form4x logo" className="db-logo-img" />
+            </div>
+            <div className="db-logo-text">
+              <span className="db-logo-name">Form4x</span>
+              <span className="db-logo-tagline">Tempat membuat Form Terlengkap</span>
+            </div>
+          </div>
+          <nav className="db-nav" aria-hidden="true">
+            {[1, 2, 3, 4].map((n) => (
+              <div key={n} className="db-static-ph" style={{ height: 40, borderRadius: 10 }} />
+            ))}
+          </nav>
+          <div className="db-sidebar-footer" aria-hidden="true">
+            <div className="db-user" style={{ pointerEvents: 'none' }}>
+              <div className="db-static-ph" style={{ width: 36, height: 36, borderRadius: '50%', flexShrink: 0 }} />
+              <div className="skel-user-text">
+                <div className="db-static-ph" style={{ width: 80, height: 12, borderRadius: 6 }} />
+                <div className="db-static-ph" style={{ width: 110, height: 10, borderRadius: 6 }} />
+              </div>
+            </div>
+          </div>
+        </aside>
+        <main className="db-main">
+          <header className="db-topbar" aria-hidden="true">
+            <div className="db-topbar-left">
+              <div className="skel skel-line title" style={{ width: 140 }} />
+            </div>
+          </header>
+          <section className="db-content">
+            <div className="skel skel-line title" style={{ width: 180, marginBottom: 18 }} />
+            <SkelCards count={6} label="Memuat dashboard..." />
+          </section>
+        </main>
       </div>
     );
   }
@@ -647,11 +976,15 @@ export default function DashboardPage() {
               id={`nav-${item.key}`}
               className={`db-nav-item ${activeNav === item.key ? 'active' : ''}`}
               onClick={() => {
-                setActiveNav(item.key);
-                setHistorySubView('list');
-                setActivityResult(null);
-                setActivityDetailSub(null);
                 setDrawerOpen(false);
+                if (item.key === activeNav) {
+                  setHistorySubView('list');
+                  setActivityResult(null);
+                  setActivityDetailSub(null);
+                  return;
+                }
+                const target = TAB_TO_PATH[item.key] || '/dashboard';
+                navigate(target);
               }}
             >
               {item.icon}
@@ -759,13 +1092,12 @@ export default function DashboardPage() {
 
                 {filteredSystemTemplates.length > 0 ? (
                   filteredSystemTemplates.map((tpl) => {
-                    // Deterministik per title, bukan idx — fix klik form ujian malah kosong saat order shuffle
                     const lower = (tpl.title || '').toLowerCase();
                     const isBlank = lower.includes('kosong') || lower.includes('blank');
                     const isAttendance = lower.includes('hadir') || lower.includes('attendance');
                     const isExam = lower.includes('ujian') || lower.includes('exam');
                     const bgClass = isBlank ? 'blank-bg' : isAttendance ? 'attendance-bg' : 'exam-bg';
-                    const subtitle = isBlank ? 'Mulai dari kosong' : isAttendance ? 'Pelacakan acara atau kelas' : 'Penilaian & Kuis';
+                    const display = getTemplateDisplay(tpl);
                     const showBadge = isExam;
                     return (
                       <div
@@ -791,8 +1123,8 @@ export default function DashboardPage() {
                           </div>
                         </div>
                         <div className="db-card-info">
-                          <p className="db-card-title">{stripHtml(tpl.title)}</p>
-                          <p className="db-card-subtitle">{subtitle}</p>
+                          <p className="db-card-title">{stripHtml(display.title)}</p>
+                          <p className="db-card-subtitle">{display.subtitle}</p>
                         </div>
                       </div>
                     );
@@ -801,43 +1133,25 @@ export default function DashboardPage() {
                   <div className="db-empty-state" style={{ gridColumn: 'span 3', padding: '24px' }}>
                     <p>Tidak ada template untuk "{searchQuery}"</p>
                   </div>
-                ) : loading ? (
+                ) : (loading || templatesLoading) ? (
                   <div className="db-empty-state" style={{ gridColumn: 'span 3', padding: '24px' }}>
                     <div className="db-spinner" style={{ margin: '0 auto 12px' }} />
                     <p>Memuat template...</p>
                   </div>
+                ) : templatesError ? (
+                  <div className="db-empty-state" style={{ gridColumn: 'span 3', padding: '24px' }}>
+                    <p>Gagal memuat template: {templatesError}</p>
+                    <button type="button" style={{ marginTop: '12px', padding: '8px 16px', borderRadius: '8px', border: 'none', background: '#1e40af', color: '#fff', cursor: 'pointer' }} onClick={() => fetchTemplates()}>
+                      Muat Ulang
+                    </button>
+                  </div>
                 ) : (
-                  <>
-                    {[
-                      { title: 'Form Kosong', subtitle: 'Mulai dari kosong', bg: 'blank-bg' },
-                      { title: 'Form Kehadiran', subtitle: 'Pelacakan acara atau kelas', bg: 'attendance-bg' },
-                      { title: 'Form Ujian', subtitle: 'Penilaian & Kuis', bg: 'exam-bg', badge: true },
-                    ].map((card, idx) => (
-                      <div key={idx} className="db-card-system" onClick={handleCreateBlank}>
-                        <div className={`db-card-preview ${card.bg}`}>
-                          {card.badge && (
-                            <span className="db-badge">
-                              <svg width="12" height="12" fill="none" viewBox="0 0 24 24" stroke="currentColor" strokeWidth={2.5}>
-                                <circle cx="12" cy="12" r="10" />
-                                <polyline points="12 6 12 12 16 14" />
-                              </svg>
-                              Timer Aktif
-                            </span>
-                          )}
-                          <div className="db-preview-doc">
-                            <div className="db-preview-line db-line-wide" />
-                            <div className="db-preview-line db-line-mid" />
-                            <div className="db-preview-line db-line-short" />
-                            <div className="db-preview-line db-line-mid" />
-                          </div>
-                        </div>
-                        <div className="db-card-info">
-                          <p className="db-card-title">{stripHtml(card.title)}</p>
-                          <p className="db-card-subtitle">{card.subtitle}</p>
-                        </div>
-                      </div>
-                    ))}
-                  </>
+                  <div className="db-empty-state" style={{ gridColumn: 'span 3', padding: '24px' }}>
+                    <p>Belum ada template sistem. Jalankan seed backend atau periksa koneksi API.</p>
+                    <button type="button" style={{ marginTop: '12px', padding: '8px 16px', borderRadius: '8px', border: 'none', background: '#1e40af', color: '#fff', cursor: 'pointer' }} onClick={() => fetchTemplates()}>
+                      Muat Ulang
+                    </button>
+                  </div>
                 )}
               </div>
 
@@ -849,7 +1163,7 @@ export default function DashboardPage() {
                     <div key={form.id} className="db-recent-card" onClick={() => handleFormClick(form)}>
                       <div className="db-recent-preview">
                         {form.banner_url ? (
-                          <NgrokImage src={form.banner_url} alt={form.title} className="db-recent-banner" />
+                          <NgrokImage src={form.banner_url} alt={stripHtml(form.title)} loading="lazy" decoding="async" className="db-recent-banner" />
                         ) : (
                           <div className="db-preview-doc">
                             <div className="db-preview-line db-line-wide" />
@@ -921,13 +1235,17 @@ export default function DashboardPage() {
           {activeNav === 'template' && (
             <>
               <h2 className="db-section-title">Semua Templat</h2>
-              {filteredTemplates.length > 0 ? (
+              {templatesLoading ? (
+                <SkelCards count={6} gridClass="db-recent-grid" label="Memuat templat..." />
+              ) : filteredTemplates.length > 0 ? (
                 <div className="db-recent-grid">
-                  {filteredTemplates.map((tpl) => (
+                  {filteredTemplates.map((tpl) => {
+                    const displayTitle = tpl.is_system ? getTemplateDisplay(tpl).title : tpl.title;
+                    return (
                     <div key={tpl.id} className="db-recent-card" onClick={() => handleTemplateClick(tpl)}>
                       <div className="db-recent-preview">
                         {tpl.banner_url ? (
-                          <NgrokImage src={tpl.banner_url} alt={tpl.title} className="db-recent-banner" />
+                          <NgrokImage src={tpl.banner_url} alt={stripHtml(displayTitle)} loading="lazy" decoding="async" className="db-recent-banner" />
                         ) : (
                           <div className="db-preview-doc">
                             <div className="db-preview-line db-line-wide" />
@@ -938,7 +1256,7 @@ export default function DashboardPage() {
                       </div>
                       <div className="db-recent-footer">
                         <div>
-                          <p className="db-recent-title">{stripHtml(tpl.title)}</p>
+                          <p className="db-recent-title">{stripHtml(displayTitle)}</p>
                           <p className="db-recent-date">{tpl.is_system ? 'Templat Sistem' : 'Templat Saya'}</p>
                         </div>
                         {!tpl.is_system && (
@@ -972,11 +1290,19 @@ export default function DashboardPage() {
                         )}
                       </div>
                     </div>
-                  ))}
+                    );
+                  })}
                 </div>
               ) : q ? (
                 <div className="db-empty-state">
                   <p>Tidak ada template untuk "{searchQuery}"</p>
+                </div>
+              ) : templatesError ? (
+                <div className="db-empty-state">
+                  <p>Gagal memuat template: {templatesError}</p>
+                  <button type="button" style={{ marginTop: '12px', padding: '8px 16px', borderRadius: '8px', border: 'none', background: '#1e40af', color: '#fff', cursor: 'pointer' }} onClick={() => fetchTemplates()}>
+                    Muat Ulang
+                  </button>
                 </div>
               ) : (
                 <div className="db-empty-state">
@@ -1003,7 +1329,7 @@ export default function DashboardPage() {
                         <div key={form.id} className="history-card">
                           <div className="history-card-preview">
                             {form.banner_url ? (
-                              <NgrokImage src={form.banner_url} alt={form.title} style={{ width: '100%', height: '100%', objectFit: 'cover' }} />
+                              <NgrokImage src={form.banner_url} alt={stripHtml(form.title)} loading="lazy" decoding="async" style={{ width: '100%', height: '100%', objectFit: 'cover', display: 'block' }} />
                             ) : (
                               <div className="db-preview-doc">
                                 <div className="db-preview-line db-line-wide" />
@@ -1131,40 +1457,168 @@ export default function DashboardPage() {
                     );
                   })()}
 
-                  {/* Table Card Container */}
-                  <div className="table-card-container">
-                    <div className="table-card-header">
-                      <h3 className="table-card-title">Daftar Responden</h3>
-                      <div className="table-header-filters">
-                        <input
-                          type="text"
-                          className="db-search"
-                          placeholder="Cari nama atau email..."
-                          value={respondentSearch}
-                          onChange={(e) => setRespondentSearch(e.target.value)}
-                          style={{ width: '220px', padding: '6px 12px', fontSize: '13px' }}
-                        />
-                        <select
-                          className="filter-select"
-                          value={statusFilter}
-                          onChange={(e) => setStatusFilter(e.target.value)}
-                        >
-                          <option value="all">Semua Status</option>
-                          <option value="completed">Selesai</option>
-                          <option value="process">Proses</option>
-                          <option value="cheated">Curang</option>
-                        </select>
+                    {/* Table Card Container */}
+                    <div className="table-card-container">
+                      <div className="table-card-header">
+                        <div className="table-card-top-row">
+                          <div className="table-card-title-wrap">
+                            <h3 className="table-card-title">Daftar Responden</h3>
+                            {hasActiveFilters && (
+                              <span className="table-filter-count-badge">
+                                {filteredRespondents.length} hasil
+                              </span>
+                            )}
+                          </div>
+                          {hasActiveFilters && (
+                            <button
+                              type="button"
+                              className="btn-reset-filters"
+                              onClick={resetAllFilters}
+                              title="Reset semua filter dan pencarian"
+                            >
+                              ✕ Reset Filter
+                            </button>
+                          )}
+                        </div>
+
+                        <div className="table-header-filters">
+                          {/* Search Input */}
+                          <div className="table-search-box">
+                            <svg className="table-search-icon" width="15" height="15" fill="none" viewBox="0 0 24 24" stroke="currentColor" strokeWidth="2.5">
+                              <circle cx="11" cy="11" r="8" />
+                              <line x1="21" y1="21" x2="16.65" y2="16.65" />
+                            </svg>
+                            <input
+                              type="text"
+                              className="db-search table-filter-search"
+                              placeholder="Cari nama, email, atau jawaban..."
+                              value={respondentSearch}
+                              onChange={(e) => {
+                                setRespondentSearch(e.target.value);
+                                setCurrentPage(1);
+                              }}
+                            />
+                            {respondentSearch && (
+                              <button
+                                type="button"
+                                className="table-search-clear"
+                                onClick={() => {
+                                  setRespondentSearch('');
+                                  setCurrentPage(1);
+                                }}
+                                title="Hapus pencarian"
+                              >
+                                ✕
+                              </button>
+                            )}
+                          </div>
+
+                          {/* Filter Soal / Identitas */}
+                          {realQuestions.length > 0 && (
+                            <div className="filter-select-wrap">
+                              <select
+                                className={`filter-select ${filterQuestionId ? 'active' : ''}`}
+                                value={filterQuestionId}
+                                onChange={(e) => {
+                                  setFilterQuestionId(e.target.value);
+                                  setFilterAnswerValue('');
+                                  setCurrentPage(1);
+                                }}
+                                title="Filter berdasarkan soal (misal: Pilih Kelas, Jurusan, dll)"
+                              >
+                                <option value="">Semua Soal / Identitas</option>
+                                {realQuestions.map((q, qIdx) => {
+                                  const fullLbl = plainLabel(q.label);
+                                  return (
+                                    <option key={q.id} value={q.id} title={fullLbl}>
+                                      {qIdx + 1}. {truncateText(fullLbl, 50)}
+                                    </option>
+                                  );
+                                })}
+                              </select>
+                            </div>
+                          )}
+
+                          {/* Filter Opsi Jawaban */}
+                          {filterQuestionId && availableAnswerValues.length > 0 && (
+                            <div className="filter-select-wrap">
+                              <select
+                                className={`filter-select ${filterAnswerValue ? 'active' : ''}`}
+                                value={filterAnswerValue}
+                                onChange={(e) => {
+                                  setFilterAnswerValue(e.target.value);
+                                  setCurrentPage(1);
+                                }}
+                                title="Filter berdasarkan nilai jawaban spesifik"
+                              >
+                                <option value="">Semua Jawaban</option>
+                                {availableAnswerValues.map((val) => (
+                                  <option key={val} value={val} title={val}>
+                                    {truncateText(val, 45)}
+                                  </option>
+                                ))}
+                              </select>
+                            </div>
+                          )}
+
+                          {/* Filter Status */}
+                          <div className="filter-select-wrap compact">
+                            <select
+                              className={`filter-select ${statusFilter !== 'all' ? 'active' : ''}`}
+                              value={statusFilter}
+                              onChange={(e) => {
+                                setStatusFilter(e.target.value);
+                                setCurrentPage(1);
+                              }}
+                            >
+                              <option value="all">Semua Status</option>
+                              <option value="completed">Selesai</option>
+                              <option value="process">Proses</option>
+                              <option value="cheated">Curang</option>
+                            </select>
+                          </div>
+
+                          {/* Sort Dropdown */}
+                          <div className="filter-select-wrap compact">
+                            <select
+                              className={`filter-select ${sortBy !== 'newest' ? 'active' : ''}`}
+                              value={sortBy}
+                              onChange={(e) => setSortBy(e.target.value)}
+                              title="Urutkan daftar responden"
+                            >
+                              <option value="newest">Terbaru</option>
+                              <option value="oldest">Terlama</option>
+                              <option value="highest_score">Nilai Tertinggi</option>
+                              <option value="lowest_score">Nilai Terendah</option>
+                              <option value="name_asc">Nama A - Z</option>
+                              <option value="name_desc">Nama Z - A</option>
+                            </select>
+                          </div>
+                        </div>
                       </div>
-                    </div>
 
                     {resultsLoading ? (
-                      <div style={{ textAlign: 'center', padding: '48px 0', color: '#64748B' }}>
-                        <div className="db-spinner" style={{ margin: '0 auto 12px' }} />
-                        <p>Memuat daftar responden...</p>
+                      <div style={{ padding: '8px 0 4px' }}>
+                        <div className="stats-cards-grid" style={{ marginBottom: 16 }} aria-hidden="true">
+                          {[1, 2, 3].map((n) => (
+                            <div key={n} className="skel-stat" />
+                          ))}
+                        </div>
+                        <SkelTableRows rows={6} />
                       </div>
                     ) : filteredRespondents.length === 0 ? (
                       <div className="db-empty-state" style={{ padding: '40px 0' }}>
-                        <p>Belum ada data responden yang sesuai.</p>
+                        <p>Tidak ada data responden yang sesuai dengan filter.</p>
+                        {hasActiveFilters && (
+                          <button
+                            type="button"
+                            className="btn-reset-filters-large"
+                            onClick={resetAllFilters}
+                            style={{ marginTop: '12px' }}
+                          >
+                            Reset Semua Filter
+                          </button>
+                        )}
                       </div>
                     ) : (
                       <>
@@ -1173,6 +1627,11 @@ export default function DashboardPage() {
                             <thead>
                               <tr>
                                 <th>NAMA</th>
+                                {selectedQuestion && (
+                                  <th className="th-col-question" title={plainLabel(selectedQuestion.label)}>
+                                    {truncateText(plainLabel(selectedQuestion.label, 'JAWABAN'), 32).toUpperCase()}
+                                  </th>
+                                )}
                                 <th>EMAIL</th>
                                 <th>TANGGAL SUBMIT</th>
                                 <th>SKOR</th>
@@ -1181,14 +1640,26 @@ export default function DashboardPage() {
                               </tr>
                             </thead>
                             <tbody>
-                              {filteredRespondents.map((sub) => {
-                                const name = sub.user?.full_name || 'Responden (User)';
-                                const email = sub.user?.email || '-';
+                              {paginatedRespondents.map((sub) => {
+                                const name = getRespondentDisplayName(sub);
+                                const email = getRespondentDisplayEmail(sub);
                                 const isCompleted = sub.isCompleted;
+                                const ansVal = selectedQuestion ? getRespondentAnswerValue(sub, selectedQuestion.id) : '';
 
                                 return (
                                   <tr key={sub.id}>
                                     <td className="td-user-name">{name}</td>
+                                    {selectedQuestion && (
+                                      <td className="td-question-ans">
+                                        {ansVal ? (
+                                          <span className="resp-q-badge" title={`${plainLabel(selectedQuestion.label)}: ${ansVal}`}>
+                                            {ansVal}
+                                          </span>
+                                        ) : (
+                                          <span className="resp-q-empty">(kosong)</span>
+                                        )}
+                                      </td>
+                                    )}
                                     <td className="td-user-email">{email}</td>
                                     <td>{formatDateString(sub.submitted_at || sub.started_at)}</td>
                                     <td className="td-score-val">
@@ -1224,21 +1695,32 @@ export default function DashboardPage() {
                         </div>
                         {/* Mobile cards — fit HP tanpa zoom/scroll kanan */}
                         <div className="results-cards-mobile">
-                          {filteredRespondents.map((sub) => {
-                            const name = sub.user?.full_name || 'Responden (User)';
-                            const email = sub.user?.email || '-';
+                          {paginatedRespondents.map((sub) => {
+                            const name = getRespondentDisplayName(sub);
+                            const email = getRespondentDisplayEmail(sub);
                             const isCompleted = sub.isCompleted;
+                            const ansVal = selectedQuestion ? getRespondentAnswerValue(sub, selectedQuestion.id) : '';
+
                             return (
                               <div key={sub.id} className="results-mobile-card">
                                 <div className="results-mobile-top">
                                   <div style={{ minWidth: 0, flex: 1 }}>
                                     <div className="results-mobile-name">{name}</div>
                                     <div className="results-mobile-email">{email}</div>
+                                    {selectedQuestion && ansVal && (
+                                      <div style={{ marginTop: '6px' }}>
+                                        <span className="resp-q-badge" title={`${plainLabel(selectedQuestion.label)}: ${ansVal}`}>
+                                          {plainLabel(selectedQuestion.label)}: {ansVal}
+                                        </span>
+                                      </div>
+                                    )}
                                   </div>
                                   {sub.is_cheated ? (
                                     <span className="status-pill cheated">• Curang</span>
                                   ) : (
-                                    <span className={`status-pill ${isCompleted ? 'completed' : 'process'}`}>• {isCompleted ? 'Selesai' : 'Proses'}</span>
+                                    <span className={`status-pill ${isCompleted ? 'completed' : 'process'}`}>
+                                      • {isCompleted ? 'Selesai' : 'Proses'}
+                                    </span>
                                   )}
                                 </div>
                                 <div className="results-mobile-meta">
@@ -1265,11 +1747,37 @@ export default function DashboardPage() {
 
                     <div className="table-card-footer">
                       <span>
-                        Menampilkan {filteredRespondents.length > 0 ? 1 : 0}-{filteredRespondents.length} dari {totalRespondents} responden
+                        {totalFilteredCount > 0
+                          ? `Menampilkan ${startIndex + 1}–${endIndex} dari ${totalFilteredCount} responden${hasActiveFilters ? ` (difilter dari ${totalRespondents})` : ''}`
+                          : `Menampilkan 0 dari ${totalRespondents} responden`}
                       </span>
                       <div className="pagination-arrows">
-                        <button className="pagination-btn" disabled>‹</button>
-                        <button className="pagination-btn" disabled>›</button>
+                        <button
+                          type="button"
+                          className="pagination-btn"
+                          disabled={safeCurrentPage <= 1}
+                          onClick={() => { setCurrentPage((p) => Math.max(1, p - 1)); scrollRiwayatTableTop(); }}
+                          title="Halaman sebelumnya"
+                          aria-label="Halaman sebelumnya"
+                        >
+                          ‹
+                        </button>
+                        <span
+                          className="pagination-page-indicator"
+                          style={{ display: 'inline-flex', alignItems: 'center', padding: '0 8px', fontSize: '12px', fontWeight: 600, color: '#475569' }}
+                        >
+                          {safeCurrentPage} / {totalPages}
+                        </span>
+                        <button
+                          type="button"
+                          className="pagination-btn"
+                          disabled={safeCurrentPage >= totalPages}
+                          onClick={() => { setCurrentPage((p) => Math.min(totalPages, p + 1)); scrollRiwayatTableTop(); }}
+                          title="Halaman berikutnya"
+                          aria-label="Halaman berikutnya"
+                        >
+                          ›
+                        </button>
                       </div>
                     </div>
                   </div>
@@ -1791,6 +2299,7 @@ export default function DashboardPage() {
                     onClick={() => {
                       setActivityResult(null);
                       setActivityDetailSub(null);
+                      setActivityAnswerFilter('all');
                     }}
                   >
                     ← Kembali ke Aktivitas Saya
@@ -1888,31 +2397,100 @@ export default function DashboardPage() {
 
                     {/* KANAN — Rincian Jawaban Responden */}
                     <section className="detail-answers-pane">
-                      <div className="detail-answers-list">
-                        {activityResult.answers.map((a, idx) => (
-                          <div key={a.question_id} className="detail-question-card activity-q-card">
-                            <div className="detail-question-header">
-                              <h3 className="detail-question-title ql-editor" dangerouslySetInnerHTML={{ __html: safeHtml(`${idx + 1}. ${prepareMathHtml(a.label || '')}`) }}>
-                              </h3>
-                              {a.is_correct !== null && a.is_correct !== undefined && (
-                                <span className={`correct-tag ${a.is_correct ? '' : 'incorrect-tag'}`}>
-                                  {a.is_correct ? '✓ Benar' : '✕ Salah'}
-                                </span>
+                      {/* Filter Tabs */}
+                      {(() => {
+                        const answers = activityResult.answers || [];
+                        const correctCount = answers.filter(a => a.is_correct === true).length;
+                        const wrongCount = answers.filter(a => a.is_correct === false).length;
+                        const ungradedCount = answers.filter(a => a.is_correct === null || a.is_correct === undefined).length;
+
+                        const filterTabs = [
+                          { key: 'all', label: `Semua (${answers.length})` },
+                          { key: 'correct', label: `✓ Benar (${correctCount})` },
+                          { key: 'wrong', label: `✕ Salah (${wrongCount})` },
+                          ...(ungradedCount > 0 ? [{ key: 'ungraded', label: `○ Tidak Dinilai (${ungradedCount})` }] : []),
+                        ];
+
+                        const filteredAnswers = answers.filter(a => {
+                          if (activityAnswerFilter === 'correct') return a.is_correct === true;
+                          if (activityAnswerFilter === 'wrong') return a.is_correct === false;
+                          if (activityAnswerFilter === 'ungraded') return a.is_correct === null || a.is_correct === undefined;
+                          return true;
+                        });
+
+                        const emptyMessages = {
+                          correct: 'Tidak ada soal yang ditandai benar',
+                          wrong: 'Tidak ada soal yang ditandai salah',
+                          ungraded: 'Tidak ada soal yang tidak dinilai',
+                          all: 'Belum ada jawaban tersedia',
+                        };
+
+                        return (
+                          <>
+                            {/* Tab Bar */}
+                            <div className="activity-answer-filter-tabs">
+                              {filterTabs.map(tab => (
+                                <button
+                                  key={tab.key}
+                                  className={`answer-filter-tab-btn ${
+                                    tab.key === 'correct' ? 'tab-correct' :
+                                    tab.key === 'wrong' ? 'tab-wrong' :
+                                    tab.key === 'ungraded' ? 'tab-ungraded' : ''
+                                  } ${activityAnswerFilter === tab.key ? 'active' : ''}`}
+                                  onClick={() => setActivityAnswerFilter(tab.key)}
+                                >
+                                  {tab.label}
+                                </button>
+                              ))}
+                            </div>
+
+                            {/* Answer List or Empty State */}
+                            <div className="detail-answers-list">
+                              {filteredAnswers.length === 0 ? (
+                                <div className="activity-answer-empty-state">
+                                  <svg width="40" height="40" fill="none" viewBox="0 0 24 24" stroke="currentColor" strokeWidth={1.5}>
+                                    {activityAnswerFilter === 'correct'
+                                      ? <path strokeLinecap="round" strokeLinejoin="round" d="M9 12l2 2 4-4m6 2a9 9 0 11-18 0 9 9 0 0118 0z" />
+                                      : activityAnswerFilter === 'wrong'
+                                        ? <path strokeLinecap="round" strokeLinejoin="round" d="M10 14l2-2m0 0l2-2m-2 2l-2-2m2 2l2 2m7-2a9 9 0 11-18 0 9 9 0 0118 0z" />
+                                        : <path strokeLinecap="round" strokeLinejoin="round" d="M12 9v2m0 4h.01m-6.938 4h13.856c1.54 0 2.502-1.667 1.732-3L13.732 4c-.77-1.333-2.694-1.333-3.464 0L3.34 16c-.77 1.333.192 3 1.732 3z" />}
+                                  </svg>
+                                  <p>{emptyMessages[activityAnswerFilter] || emptyMessages.all}</p>
+                                </div>
+                              ) : (
+                                filteredAnswers.map((a) => {
+                                  const origIdx = answers.indexOf(a);
+                                  return (
+                                    <div key={a.question_id} className="detail-question-card activity-q-card">
+                                      <div className="detail-question-header">
+                                        <h3 className="detail-question-title ql-editor" dangerouslySetInnerHTML={{ __html: safeHtml(`${origIdx + 1}. ${prepareMathHtml(a.label || '')}`) }}>
+                                        </h3>
+                                        {a.is_correct !== null && a.is_correct !== undefined ? (
+                                          <span className={`correct-tag ${a.is_correct ? '' : 'incorrect-tag'}`}>
+                                            {a.is_correct ? '✓ Benar' : '✕ Salah'}
+                                          </span>
+                                        ) : (
+                                          <span className="correct-tag ungraded-tag">○ Tidak Dinilai</span>
+                                        )}
+                                      </div>
+                                      <div className="resp-answer-value">
+                                        <span className="ans-label-tag">Jawaban kamu:</span>
+                                        <span className="ans-text-content ql-editor" dangerouslySetInnerHTML={{ __html: a.user_answer ? safeHtml(prepareMathHtml(a.user_answer)) : '<i style="color:#94a3b8">(tidak dijawab)</i>' }} />
+                                      </div>
+                                      {a.correct_answer && (
+                                        <div className="resp-answer-value key-answer-box">
+                                          <span className="key-label-tag">Kunci Jawaban:</span>
+                                          <span className="key-text-content ql-editor" dangerouslySetInnerHTML={{ __html: safeHtml(prepareMathHtml(a.correct_answer)) }} />
+                                        </div>
+                                      )}
+                                    </div>
+                                  );
+                                })
                               )}
                             </div>
-                            <div className="resp-answer-value">
-                              <span className="ans-label-tag">Jawaban kamu:</span>
-                              <span className="ans-text-content ql-editor" dangerouslySetInnerHTML={{ __html: a.user_answer ? safeHtml(prepareMathHtml(a.user_answer)) : '<i style="color:#94a3b8">(tidak dijawab)</i>' }} />
-                            </div>
-                            {a.correct_answer && (
-                              <div className="resp-answer-value key-answer-box">
-                                <span className="key-label-tag">Kunci Jawaban:</span>
-                                <span className="key-text-content ql-editor" dangerouslySetInnerHTML={{ __html: safeHtml(prepareMathHtml(a.correct_answer)) }} />
-                              </div>
-                            )}
-                          </div>
-                        ))}
-                      </div>
+                          </>
+                        );
+                      })()}
                     </section>
                   </div>
                 </div>

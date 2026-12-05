@@ -1,9 +1,9 @@
 import { Link } from 'react-router-dom'
 import '../styles/landing.css'
-import logoForm4x from '../assets/logo_form4x.png';
-import ThemeToggle from '../components/ThemeToggle';
+
 import InteractiveCubeBackground from '../components/InteractiveCubeBackground';
 import LandingNav from '../components/LandingNav';
+import LandingFooter from '../components/LandingFooter';
 
 /* ─── TentangPage ─── */
 const TentangPage = () => {
@@ -20,7 +20,7 @@ const TentangPage = () => {
     { title: 'Cerdas (AI-Powered)', desc: 'Pengemampuan AI untuk membuat kuis, survei, dan soal ujian otomatis dengan cepat.' },
     { title: 'Sederhana', desc: 'Antarmuka bersih dan langkah yang jelas, fokus pada isi bukan pengaturan rumit.' },
     { title: 'Andal & Terstruktur', desc: 'Penyimpanan terstruktur dengan autentikasi aman dan ekspor data yang akurat.' },
-    { title: 'Inklusif', desc: 'Dapat diisi dengan atau tanpa akun, mendukung pengisian anonim via identitas browser.' },
+    { title: 'Aman & Terverifikasi', desc: 'Pengisian form terintegrasi dengan akun pengguna terverifikasi demi validitas data.' },
   ]
 
   const team = [
@@ -162,12 +162,7 @@ const TentangPage = () => {
         </div>
       </section>
 
-      <footer className="hp-footer">
-        <div className="hp-footer-inner">
-          <div className="hp-footer-brand">Form4x</div>
-          <p className="hp-footer-copy">© 2026 Form4x. All rights reserved.</p>
-        </div>
-      </footer>
+      <LandingFooter />
     </div>
   )
 }

@@ -107,6 +107,7 @@ class FormData {
   final String slug;
   final String? joinToken;
   final bool requireJoinToken;
+  final bool requireFullscreen;
   final bool acceptResponses;
   final String? startDate;
   final String? endDate;
@@ -114,6 +115,8 @@ class FormData {
   // pemilik: pembuka yang adalah owner tidak di-join sebagai responden
   // sehingga tidak tercatat di Aktivitas Saya (parity perilaku web).
   final String? ownerId;
+  final bool allowSeeResult;
+  final bool revealAnswers;
   final List<Question> questions;
 
   FormData({
@@ -124,7 +127,10 @@ class FormData {
     required this.slug,
     this.joinToken,
     this.requireJoinToken = false,
+    this.requireFullscreen = false,
     this.acceptResponses = true,
+    this.allowSeeResult = false,
+    this.revealAnswers = false,
     this.startDate,
     this.endDate,
     this.ownerId,
@@ -145,7 +151,10 @@ class FormData {
       // Tetap baca join_token bila ada (compat form lama), utama pakai flag bool.
       joinToken: map['join_token']?.toString(),
       requireJoinToken: map['require_join_token'] == true,
+      requireFullscreen: map['require_fullscreen'] == true,
       acceptResponses: map['accept_responses'] == true || map['accept_responses'] == null,
+      allowSeeResult: map['allow_see_result'] == true,
+      revealAnswers: map['reveal_answers'] == true,
       startDate: map['start_date']?.toString(),
       endDate: map['end_date']?.toString(),
       ownerId: map['owner_id']?.toString(),

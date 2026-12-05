@@ -1,5 +1,23 @@
-import { useEffect, useState, useCallback } from 'react';
+import { useEffect, useState, useCallback, useMemo, useRef } from 'react';
 import { useNavigate, useParams, useSearchParams } from 'react-router-dom';
+import {
+  DndContext,
+  closestCenter,
+  PointerSensor,
+  TouchSensor,
+  KeyboardSensor,
+  useSensor,
+  useSensors,
+  DragOverlay,
+} from '@dnd-kit/core';
+import {
+  SortableContext,
+  verticalListSortingStrategy,
+  useSortable,
+  arrayMove,
+  sortableKeyboardCoordinates,
+} from '@dnd-kit/sortable';
+import { CSS } from '@dnd-kit/utilities';
 import RichTextEditor from '../components/RichTextEditor';
 import { getMe, logout } from '../api/auth';
 import { createForm, getForm, updateForm, generateQR } from '../api/forms';
@@ -16,10 +34,18 @@ import {
 import { downloadTemplateDocx, previewDocxImport, confirmDocxImport } from '../api/docx';
 import { apiFetch, API_BASE_URL } from '../api/config';
 import { getValidToken } from '../utils/authStorage';
+import 'highlight.js/styles/atom-one-dark.min.css';
+import 'katex/dist/katex.min.css';
 import '../styles/form-builder.css';
 import logoForm4x from '../assets/logo_form4x.png';
 import ThemeToggle from '../components/ThemeToggle';
 import NgrokImage from '../components/NgrokImage';
+import ShareCard from '../components/ShareCard';
+import { safeHtml } from '../utils/safeHtml';
+import { normalizeFileUrl } from '../utils/normalizeFileUrl';
+import { prepareMathHtml } from '../utils/mathRender';
+import { enhanceCodeBlocks } from '../utils/codeCopy';
+import { DEFAULT_ACCENT, THEME_PRESETS, normalizeTheme, themeAccent, themeStyle } from '../utils/formTheme';
 
 const QUESTION_TYPES = [
   { value: 'text', label: 'Teks' },
@@ -54,6 +80,99 @@ function getSections(questions) {
   return sections;
 }
 
+const qKeyOf = (q) => q.id || q._tempId;
+
+// Split flat array jadi blok: tiap page_break mulai blok baru.
+// Return [{ key, start, end }] index flat inklusif.
+function getBlockRanges(list) {
+  const ranges = [];
+  let start = 0;
+  let key = 'sec-leading';
+  for (let i = 0; i < list.length; i++) {
+    if (list[i].type === 'page_break') {
+      if (i > start) {
+        ranges.push({ key, start, end: i - 1 });
+      } else if (ranges.length === 0 && i === 0) {
+        // tidak ada leading block, jangan push kosong
+      }
+      key = `sec-${qKeyOf(list[i])}`;
+      start = i;
+    }
+  }
+  if (list.length > start || ranges.length === 0) {
+    ranges.push({ key, start, end: list.length - 1 });
+  } else if (list.length > 0) {
+    // blok terakhir sudah di-push? pastikan blok pb terakhir ikut
+    const last = ranges[ranges.length - 1];
+    if (!last || last.end < list.length - 1) {
+      ranges.push({ key, start, end: list.length - 1 });
+    }
+  }
+  return ranges;
+}
+
+function getBlockIndexForFlatIdx(ranges, flatIdx) {
+  for (let i = 0; i < ranges.length; i++) {
+    if (flatIdx >= ranges[i].start && flatIdx <= ranges[i].end) return i;
+  }
+  return -1;
+}
+
+function DragHandle({ listeners, attributes, disabled, title }) {
+  return (
+    <button
+      type="button"
+      className={`fb-drag-handle ${disabled ? 'disabled' : ''}`}
+      {...attributes}
+      {...listeners}
+      disabled={disabled}
+      title={title || 'Geser untuk pindah urutan'}
+      aria-label="Geser untuk pindah urutan"
+      onClick={(e) => e.stopPropagation()}
+    >
+      <svg width="10" height="16" fill="currentColor" viewBox="0 0 10 16" aria-hidden="true">
+        <circle cx="2.5" cy="2.5" r="1.2" />
+        <circle cx="7.5" cy="2.5" r="1.2" />
+        <circle cx="2.5" cy="8" r="1.2" />
+        <circle cx="7.5" cy="8" r="1.2" />
+        <circle cx="2.5" cy="13.5" r="1.2" />
+        <circle cx="7.5" cy="13.5" r="1.2" />
+      </svg>
+    </button>
+  );
+}
+
+function SortableRow({ id, disabled, isSection, data, children }) {
+  const { attributes, listeners, setNodeRef, transform, transition, isDragging } = useSortable({
+    id,
+    disabled,
+    data,
+  });
+  const style = {
+    // Translate (translate3d) = GPU-composited, jauh lebih smooth dari Transform (scale ikut dihitung).
+    // Fallback easing halus bila dnd-kit tidak menyediakan transition.
+    transform: CSS.Translate.toString(transform),
+    transition: transition ?? 'transform 260ms cubic-bezier(0.22, 1, 0.36, 1)',
+  };
+  return (
+    <div
+      ref={setNodeRef}
+      style={style}
+      className={`fb-sort-row ${isSection ? 'is-section' : ''} ${isDragging ? 'is-dragging' : ''} ${disabled ? 'no-drag' : ''}`}
+    >
+      {!disabled && (
+        <DragHandle
+          listeners={listeners}
+          attributes={attributes}
+          disabled={disabled}
+          title={isSection ? 'Geser bagian (beserta isinya)' : 'Geser soal ke atas / bawah'}
+        />
+      )}
+      <div className="fb-sort-content">{children}</div>
+    </div>
+  );
+}
+
 function generateSlug(title) {
   return title
     .toLowerCase()
@@ -64,8 +183,22 @@ function generateSlug(title) {
 }
 
 /* ========== PREVIEW PANEL COMPONENT ========== */
+function usePreviewCodeCopy(ref) {
+  useEffect(() => {
+    const el = ref.current;
+    if (!el) return;
+    const run = () => { try { enhanceCodeBlocks(el); } catch {} };
+    run();
+    const t = setTimeout(run, 50);
+    const mo = new MutationObserver(run);
+    mo.observe(el, { childList: true, subtree: true });
+    return () => { clearTimeout(t); mo.disconnect(); };
+  });
+}
 function PreviewPanel({ formData, questions, onClose }) {
   const [previewAnswers, setPreviewAnswers] = useState({});
+  const previewRef = useRef(null);
+  usePreviewCodeCopy(previewRef);
 
   // Sort & split into sections (reuse same logic as builder)
   const sortedQuestions = [...questions].sort((a, b) => (a.order_index ?? 0) - (b.order_index ?? 0));
@@ -108,7 +241,7 @@ function PreviewPanel({ formData, questions, onClose }) {
 
   return (
     <div className="fb-preview-overlay" onClick={onClose}>
-      <div className="fb-preview-panel" onClick={(e) => e.stopPropagation()}>
+      <div className="fb-preview-panel" onClick={(e) => e.stopPropagation()} style={themeStyle(formData.theme)}>
         {/* Preview Header */}
         <div className="fb-preview-header">
           <div className="fb-preview-header-left">
@@ -127,7 +260,7 @@ function PreviewPanel({ formData, questions, onClose }) {
         </div>
 
         {/* Preview Content — scrollable */}
-        <div className="fb-preview-content">
+        <div className="fb-preview-content" ref={previewRef}>
           {/* Banner */}
           {formData.banner_url && (
             <div className="prev-banner-wrap">
@@ -141,7 +274,7 @@ function PreviewPanel({ formData, questions, onClose }) {
             {formData.description && (
               <div
                 className="prev-form-desc ql-editor"
-                dangerouslySetInnerHTML={{ __html: formData.description }}
+                dangerouslySetInnerHTML={{ __html: safeHtml(prepareMathHtml(formData.description)) }}
               />
             )}
           </div>
@@ -176,8 +309,8 @@ function PreviewPanel({ formData, questions, onClose }) {
                       <div className="prev-q-header">
                         <span className="prev-q-number">{displayNum}.</span>
                         <span
-                          className="prev-q-label"
-                          dangerouslySetInnerHTML={{ __html: q.label }}
+                          className="prev-q-label ql-editor"
+                          dangerouslySetInnerHTML={{ __html: safeHtml(prepareMathHtml(q.label)) }}
                         />
                         {q.is_required && <span className="prev-q-required">*</span>}
                       </div>
@@ -207,8 +340,8 @@ function PreviewPanel({ formData, questions, onClose }) {
                                   {isSelected && <div className="prev-radio-dot" />}
                                 </div>
                                 <span
-                                  className="prev-opt-label"
-                                  dangerouslySetInnerHTML={{ __html: opt.label }}
+                                  className="prev-opt-label ql-editor"
+                                  dangerouslySetInnerHTML={{ __html: safeHtml(prepareMathHtml(opt.label)) }}
                                 />
                                 <input
                                   type="radio"
@@ -242,8 +375,8 @@ function PreviewPanel({ formData, questions, onClose }) {
                                   )}
                                 </div>
                                 <span
-                                  className="prev-opt-label"
-                                  dangerouslySetInnerHTML={{ __html: opt.label }}
+                                  className="prev-opt-label ql-editor"
+                                  dangerouslySetInnerHTML={{ __html: safeHtml(prepareMathHtml(opt.label)) }}
                                 />
                                 <input
                                   type="checkbox"
@@ -356,6 +489,9 @@ export default function FormBuilderPage() {
   const [showBulkConfirm, setShowBulkConfirm] = useState(false);
   const [bulkDeleting, setBulkDeleting] = useState(false);
   const [confirmSingleIdx, setConfirmSingleIdx] = useState(null);
+  // Hapus kunci jawaban state
+  const [showClearKeysConfirm, setShowClearKeysConfirm] = useState(false);
+  const [clearKeysTarget, setClearKeysTarget] = useState(null); // {mode:'single'|'selected'|'all', qIdx?:number}
 
   // Import DOCX state
   const [showImportModal, setShowImportModal] = useState(false);
@@ -383,6 +519,7 @@ export default function FormBuilderPage() {
     shuffle_questions: false,
     shuffle_options: false,
     banner_url: null,
+    theme: null,
     start_date: '',
     end_date: '',
     join_token: null,
@@ -431,6 +568,7 @@ export default function FormBuilderPage() {
             shuffle_questions: form.shuffle_questions ?? false,
             shuffle_options: form.shuffle_options ?? false,
             banner_url: form.banner_url || null,
+            theme: form.theme || null,
             start_date: form.start_date ? form.start_date.substring(0, 16) : '',
             end_date: form.end_date ? form.end_date.substring(0, 16) : '',
             join_token: form.join_token,
@@ -456,15 +594,54 @@ export default function FormBuilderPage() {
               }))
           );
         } else if (templateId) {
-          // Create from template: load template questions as initial data
+          // Create from template: load template questions + ALL form settings as initial data
           try {
             const tpl = await getTemplate(t, templateId);
+            let desc = tpl.description || '';
+            let metaSettings = {};
+            if (desc.includes('form-settings-meta')) {
+              try {
+                const match = desc.match(/class="form-settings-meta"[^>]*data-value="([^"]+)"/);
+                if (match && match[1]) {
+                  metaSettings = JSON.parse(decodeURIComponent(escape(atob(match[1]))));
+                }
+              } catch (e) {
+                console.error('Failed to parse form-settings-meta', e);
+              }
+              desc = desc.replace(/<div class="form-settings-meta"[^>]*>.*?<\/div>/gs, '').trim();
+            }
+            if (tpl.questions && tpl.questions.length > 0 && tpl.questions[0].settings && tpl.questions[0].settings.__form_settings__) {
+              metaSettings = { ...tpl.questions[0].settings.__form_settings__, ...metaSettings };
+            }
+
             setFormData((prev) => ({
               ...prev,
               title: tpl.title || '',
-              description: tpl.description || '',
+              description: desc,
               banner_url: tpl.banner_url || null,
+              theme: tpl.theme || metaSettings.theme || null,
+              // FIX: Load ALL form settings from template (Bug: settings were resetting to defaults)
+              accept_responses: tpl.accept_responses ?? metaSettings.accept_responses ?? true,
+              allow_see_result: tpl.allow_see_result ?? metaSettings.allow_see_result ?? false,
+              max_submissions: tpl.max_submissions ?? metaSettings.max_submissions ?? 0,
+              require_fullscreen: tpl.require_fullscreen ?? metaSettings.require_fullscreen ?? false,
+              reveal_answers: tpl.reveal_answers ?? metaSettings.reveal_answers ?? false,
+              shuffle_questions: tpl.shuffle_questions ?? metaSettings.shuffle_questions ?? false,
+              shuffle_options: tpl.shuffle_options ?? metaSettings.shuffle_options ?? false,
+              start_date: (tpl.start_date || metaSettings.start_date) ? (tpl.start_date || metaSettings.start_date).substring(0, 16) : '',
+              end_date: (tpl.end_date || metaSettings.end_date) ? (tpl.end_date || metaSettings.end_date).substring(0, 16) : '',
             }));
+            // Sync maxSubmissionsMode & customMaxSubmissions state variables
+            const maxSub = tpl.max_submissions ?? metaSettings.max_submissions ?? 0;
+            if (maxSub === 1) {
+              setMaxSubmissionsMode('once');
+            } else if (maxSub === 0) {
+              setMaxSubmissionsMode('unlimited');
+            } else {
+              setMaxSubmissionsMode('custom');
+              setCustomMaxSubmissions(maxSub);
+            }
+            setUseJoinToken(!!(tpl.use_join_token ?? metaSettings.use_join_token));
             setQuestions(
               (tpl.questions || [])
                 .sort((a, b) => a.order_index - b.order_index)
@@ -482,11 +659,12 @@ export default function FormBuilderPage() {
                     value: o.value || '',
                     order_index: oidx,
                     is_correct: o.is_correct || false,
+                    is_other: !!o.is_other,
                   })),
                 }))
             );
           } catch {
-        showToast('Gagal memuat template', 'error');
+            showToast('Gagal memuat template', 'error');
           }
         }
       } catch {
@@ -498,6 +676,17 @@ export default function FormBuilderPage() {
 
     load();
   }, [formId, templateId, navigate, showToast]);
+
+  // ponytail: auto-QR sekali bila published tapi qr kosong (thumbnail kartu).
+  const autoQrDoneRef = useRef(false);
+  useEffect(() => {
+    if (autoQrDoneRef.current) return;
+    if (formData.status !== 'published' || !formData.id || formData.qr_code_url || !token) return;
+    autoQrDoneRef.current = true;
+    generateQR(token, formData.id)
+      .then((qr) => setFormData((prev) => ({ ...prev, qr_code_url: qr.qr_code_url })))
+      .catch(() => { autoQrDoneRef.current = false; });
+  }, [formData.status, formData.id, formData.qr_code_url, token]);
 
   // Drawer swipe open dari edge kiri
   useEffect(() => {
@@ -531,15 +720,30 @@ export default function FormBuilderPage() {
         // Ini fix bug "hapus soal lalu Simpan Draf malah nambah": sebelumnya loop per-question
         // hanya update/create (q.id && _saved) tanpa delete orphan, dan skip q.id && !_saved.
         // Backend forms.py:211 akan delete orphan atomik. Jika sudah ada submission, backend 409 (sengaja).
+        const cleanMediaPayload = (html) => {
+          if (!html || typeof html !== 'string') return html || '';
+          return html.replace(/<img([^>]*)\s+data-original-src="([^"]+)"([^>]*)>/gi, (match, p1, orig, p2) => {
+            let rest = `${p1} ${p2}`
+              .replace(/\s*data-ngrok-fixed="[^"]*"/gi, '')
+              .replace(/\s*data-blob-url="[^"]*"/gi, '')
+              .replace(/\s*data-original-src="[^"]*"/gi, '')
+              .trim();
+            if (!/src=/i.test(rest) || /src=["']blob:/i.test(rest)) {
+              rest = rest.replace(/src=["'][^"']*["']/gi, '').trim();
+            }
+            return `<img src="${orig}" ${rest} />`.replace(/\s{2,}/g, ' ');
+          });
+        };
+
         const questionsPayload = questions.map((q, idx) => ({
           type: q.type,
-          label: q.label,
+          label: cleanMediaPayload(q.label),
           placeholder: q.placeholder || '',
           is_required: q.is_required,
           order_index: idx,
           settings: q.settings || {},
           options: (q.options || []).map((o, oidx) => ({
-            label: o.label,
+            label: cleanMediaPayload(o.label),
             value: o.value || '',
             order_index: oidx,
             is_correct: !!o.is_correct,
@@ -561,6 +765,7 @@ export default function FormBuilderPage() {
             shuffle_questions: !!formData.shuffle_questions,
             shuffle_options: !!formData.shuffle_options,
             banner_url: formData.banner_url,
+            theme: formData.theme,
             start_date: formData.start_date || null,
             end_date: formData.end_date || null,
             use_join_token: useJoinToken,
@@ -591,7 +796,7 @@ export default function FormBuilderPage() {
                 if (publishOk) {
                   setFormData((prev) => ({ ...prev, status: 'published' }));
                   showToast('Form berhasil dipublikasikan! (Soal tidak diubah karena sudah ada jawaban)', 'success');
-                  try { const qr = await generateQR(token, formData.id); setFormData((prev) => ({ ...prev, qr_code_url: qr.qr_code_url })); } catch { }
+                  await openShareAfterPublish(formData.id);
                   return;
                 }
               } catch { }
@@ -628,10 +833,7 @@ export default function FormBuilderPage() {
         if (publish) {
           showToast('Form berhasil dipublikasikan! Link siap dibagikan.', 'success');
           if (formData.id) {
-            try {
-              const qr = await generateQR(token, formData.id);
-              setFormData((prev) => ({ ...prev, qr_code_url: qr.qr_code_url }));
-            } catch { /* ignore */ }
+            await openShareAfterPublish(formData.id);
           }
         } else {
           showToast('Form berhasil disimpan!', 'success');
@@ -653,6 +855,7 @@ export default function FormBuilderPage() {
           slug,
           template_id: templateId || null,
           banner_url: formData.banner_url,
+          theme: formData.theme,
           start_date: formData.start_date || null,
           end_date: formData.end_date || null,
           use_join_token: useJoinToken,
@@ -746,10 +949,7 @@ export default function FormBuilderPage() {
           showToast('Form berhasil disimpan!', 'success');
         }
         if (publish && created.id) {
-          try {
-            const qr = await generateQR(token, created.id);
-            setFormData((prev) => ({ ...prev, qr_code_url: qr.qr_code_url }));
-          } catch { /* ignore */ }
+          await openShareAfterPublish(created.id);
         }
       }
     } catch (err) {
@@ -777,24 +977,71 @@ export default function FormBuilderPage() {
     setShowConfirmTemplateSave(false);
     setTemplateSaving(true);
     try {
+      // Build max_submissions from mode
+      let maxSub = 0;
+      if (maxSubmissionsMode === 'once') {
+        maxSub = 1;
+      } else if (maxSubmissionsMode === 'custom') {
+        maxSub = Math.max(2, customMaxSubmissions);
+      }
+
+      const formSettings = {
+        accept_responses: formData.accept_responses,
+        allow_see_result: formData.allow_see_result,
+        max_submissions: maxSub,
+        require_fullscreen: formData.require_fullscreen,
+        reveal_answers: formData.reveal_answers,
+        shuffle_questions: formData.shuffle_questions,
+        shuffle_options: formData.shuffle_options,
+        use_join_token: useJoinToken,
+        start_date: formData.start_date || null,
+        end_date: formData.end_date || null,
+        theme: formData.theme,
+      };
+
+      const cleanDesc = (formData.description || '').replace(/<div class="form-settings-meta"[^>]*>.*?<\/div>/gs, '').trim();
+      let encodedMeta = '';
+      try {
+        encodedMeta = btoa(unescape(encodeURIComponent(JSON.stringify(formSettings))));
+      } catch (e) {
+        console.error(e);
+      }
+      const embeddedDescription = encodedMeta
+        ? `${cleanDesc}<div class="form-settings-meta" data-value="${encodedMeta}" style="display:none"></div>`
+        : cleanDesc;
+
+      const templateQuestions = questions.map((q, idx) => ({
+        type: q.type,
+        label: q.label,
+        placeholder: q.placeholder || '',
+        is_required: q.is_required,
+        order_index: idx,
+        settings: idx === 0 ? { ...(q.settings || {}), __form_settings__: formSettings } : (q.settings || {}),
+        options: (q.options || []).map((o, oidx) => ({
+          label: o.label,
+          value: o.value || '',
+          order_index: oidx,
+          is_correct: o.is_correct || false,
+          is_other: !!o.is_other,
+        })),
+      }));
+
       const created = await createTemplate(token, {
         title: formData.title,
-        description: formData.description,
+        description: embeddedDescription,
         banner_url: formData.banner_url,
-        questions: questions.map((q, idx) => ({
-          type: q.type,
-          label: q.label,
-          placeholder: q.placeholder || '',
-          is_required: q.is_required,
-          order_index: idx,
-          settings: q.settings || {},
-          options: (q.options || []).map((o, oidx) => ({
-            label: o.label,
-            value: o.value || '',
-            order_index: oidx,
-            is_correct: o.is_correct || false,
-          })),
-        })),
+        theme: formData.theme,
+        questions: templateQuestions,
+        accept_responses: formData.accept_responses,
+        allow_see_result: formData.allow_see_result,
+        max_submissions: maxSub,
+        require_fullscreen: formData.require_fullscreen,
+        reveal_answers: formData.reveal_answers,
+        shuffle_questions: formData.shuffle_questions,
+        shuffle_options: formData.shuffle_options,
+        use_join_token: useJoinToken,
+        start_date: formData.start_date || null,
+        end_date: formData.end_date || null,
       });
       showToast('Template berhasil disimpan! Muncul di Dashboard > Template', 'success');
     } catch (err) {
@@ -992,23 +1239,80 @@ export default function FormBuilderPage() {
     );
   };
 
-  // Tandai SATU opsi sebagai jawaban benar (kunci jawaban). Klik lagi = hapus kunci.
+  // Tandai opsi sebagai kunci jawaban. Checkbox = multi (toggle independen, all-or-nothing), single_choice/dropdown = single.
   const markCorrectOption = (qIndex, oIndex) => {
     setQuestions((prev) =>
-      prev.map((q, i) =>
-        i === qIndex
-          ? {
-            ...q,
+      prev.map((q, i) => {
+        if (i !== qIndex) return q;
+        const isCheckbox = q.type === 'checkbox';
+        return {
+          ...q,
+          _saved: false,
+          options: q.options.map((o, j) => ({
+            ...o,
+            is_correct: isCheckbox
+              ? j === oIndex ? !o.is_correct : o.is_correct
+              : j === oIndex ? !o.is_correct : false,
             _saved: false,
-            options: q.options.map((o, j) => ({
-              ...o,
-              is_correct: j === oIndex ? !o.is_correct : false,
-              _saved: false,
-            })),
-          }
-          : q
-      )
+          })),
+        };
+      })
     );
+  };
+
+  // ===== HAPUS KUNCI JAWABAN (per-soal / bulk / semua) =====
+  const countQuestionsWithKeys = (list = questions) =>
+    list.filter((q) => supportsCorrectAnswer(q.type) && (q.options || []).some((o) => o.is_correct)).length;
+
+  const requestClearKeys = (mode, qIdx = null) => {
+    let affected = 0;
+    if (mode === 'single' && qIdx !== null) {
+      const q = questions[qIdx];
+      if (!q || !supportsCorrectAnswer(q.type)) return;
+      affected = (q.options || []).filter((o) => o.is_correct).length > 0 ? 1 : 0;
+      if (affected === 0) { showToast('Soal ini tidak punya kunci jawaban', 'info'); return; }
+    } else if (mode === 'selected') {
+      affected = questions.filter((q) => bulkSelected.has(getQKey(q)) && supportsCorrectAnswer(q.type) && (q.options || []).some((o)=>o.is_correct)).length;
+      if (affected === 0) { showToast('Soal terpilih tidak ada yang punya kunci jawaban', 'info'); return; }
+    } else if (mode === 'all') {
+      affected = countQuestionsWithKeys();
+      if (affected === 0) { showToast('Tidak ada soal dengan kunci jawaban', 'info'); return; }
+    }
+    setClearKeysTarget({ mode, qIdx, affected });
+    setShowClearKeysConfirm(true);
+  };
+
+  const executeClearKeys = () => {
+    if (!clearKeysTarget) return;
+    const { mode, qIdx } = clearKeysTarget;
+    let cleared = 0;
+    if (mode === 'single' && qIdx !== null) {
+      setQuestions((prev) => prev.map((q, i) => {
+        if (i !== qIdx) return q;
+        if (!supportsCorrectAnswer(q.type) || !(q.options||[]).some(o=>o.is_correct)) return q;
+        cleared = 1;
+        return { ...q, _saved:false, options: q.options.map((o)=>({...o, is_correct:false, _saved:false})) };
+      }));
+      // need sync count after setQuestions — use affected from target
+      setTimeout(()=>showToast(`Kunci jawaban dihapus — jangan lupa klik Simpan`, 'success'), 10);
+    } else if (mode === 'selected') {
+      const toClearKeys = new Set(questions.filter((q)=>bulkSelected.has(getQKey(q)) && supportsCorrectAnswer(q.type) && (q.options||[]).some(o=>o.is_correct)).map(getQKey));
+      cleared = toClearKeys.size;
+      setQuestions((prev)=> prev.map((q)=>{
+        if(!toClearKeys.has(getQKey(q))) return q;
+        return { ...q, _saved:false, options: q.options.map((o)=>({...o, is_correct:false, _saved:false})) };
+      }));
+      setTimeout(()=>showToast(`${cleared} soal terpilih kunci dihapus — jangan lupa klik Simpan`, 'success'), 10);
+    } else if (mode === 'all') {
+      cleared = countQuestionsWithKeys();
+      setQuestions((prev)=> prev.map((q)=>{
+        if(!supportsCorrectAnswer(q.type) || !(q.options||[]).some(o=>o.is_correct)) return q;
+        return { ...q, _saved:false, options: q.options.map((o)=>({...o, is_correct:false, _saved:false})) };
+      }));
+      setTimeout(()=>showToast(`${cleared} soal kunci dihapus — jangan lupa klik Simpan`, 'success'), 10);
+    }
+    setShowClearKeysConfirm(false);
+    setClearKeysTarget(null);
   };
 
   const getPublicLink = () => {
@@ -1036,6 +1340,16 @@ export default function FormBuilderPage() {
       showToast(err.message, 'error');
     }
   };
+
+  // ponytail: QR tetap PNG backend (tanpa lib baru). Buka modal tiap Publish sukses.
+  const openShareAfterPublish = useCallback(async (formId) => {
+    if (!formId) return;
+    try {
+      const qr = await generateQR(token, formId);
+      setFormData((prev) => ({ ...prev, qr_code_url: qr.qr_code_url }));
+    } catch { /* QR gagal -> modal tetap dibuka berisi link */ }
+    setShowQrModal(true);
+  }, [token]);
 
   // ============================================================
   // IMPORT DOCX HANDLERS
@@ -1196,7 +1510,7 @@ export default function FormBuilderPage() {
     setBannerUploading(true);
     try {
       const result = await uploadFile(token, file);
-      const cleanUrl = (result.file_url || '').trim();
+      const cleanUrl = normalizeFileUrl((result.file_url || '').trim());
       console.log('[Banner] uploaded URL:', cleanUrl);
       setFormData((prev) => ({ ...prev, banner_url: cleanUrl }));
       showToast('Banner berhasil diupload — jangan lupa klik Simpan Draf', 'success');
@@ -1221,7 +1535,7 @@ export default function FormBuilderPage() {
 
   const hasOptions = (type) => ['single_choice', 'checkbox', 'dropdown'].includes(type);
 
-  const supportsCorrectAnswer = (type) => ['single_choice', 'dropdown'].includes(type);
+  const supportsCorrectAnswer = (type) => ['single_choice', 'checkbox', 'dropdown'].includes(type);
 
   const isSection = (type) => type === 'page_break';
 
@@ -1246,6 +1560,86 @@ export default function FormBuilderPage() {
     );
   };
 
+  // ===== DRAG REORDER (dnd-kit, handle kiri, dalam-section) =====
+  // Aturan: soal biasa hanya bisa pindah dalam blok section-nya.
+  // Section (page_break) pindah sebagai blok beserta isinya. Disable saat bulkMode.
+  const [activeDragId, setActiveDragId] = useState(null);
+  const dragSensors = useSensors(
+    useSensor(PointerSensor, { activationConstraint: { distance: 5 } }),
+    useSensor(TouchSensor, { activationConstraint: { delay: 220, tolerance: 6 } }),
+    useSensor(KeyboardSensor, { coordinateGetter: sortableKeyboardCoordinates })
+  );
+  const sortableIds = useMemo(() => questions.map((q) => qKeyOf(q)), [questions]);
+  const activeDragItem = useMemo(
+    () => questions.find((q) => qKeyOf(q) === activeDragId) || null,
+    [questions, activeDragId]
+  );
+
+  const handleDragStart = useCallback((event) => {
+    setActiveDragId(event.active?.id ?? null);
+  }, []);
+
+  const handleDragCancel = useCallback(() => setActiveDragId(null), []);
+
+  // Implementasi final drag-end (dipisah agar mudah dibaca & di-test):
+  // - soal biasa: arrayMove dalam bloknya saja
+  // - section: pindah seluruh blok [pb..soal] ke posisi blok lain
+  const applyDragEnd = useCallback((activeId, overId) => {
+    if (!activeId || !overId || activeId === overId) return;
+    // Pre-check antar-blok di luar updater agar toast tidak double (StrictMode)
+    const cur = questions;
+    const curOld = cur.findIndex((q) => qKeyOf(q) === activeId);
+    const curNew = cur.findIndex((q) => qKeyOf(q) === overId);
+    if (curOld >= 0 && curNew >= 0 && cur[curOld].type !== 'page_break') {
+      const r = getBlockRanges(cur);
+      if (getBlockIndexForFlatIdx(r, curOld) !== getBlockIndexForFlatIdx(r, curNew)) {
+        showToast('Soal hanya bisa dipindah dalam bagian yang sama', 'error');
+        return;
+      }
+    }
+    setQuestions((prev) => {
+      const oldIndex = prev.findIndex((q) => qKeyOf(q) === activeId);
+      const newIndex = prev.findIndex((q) => qKeyOf(q) === overId);
+      if (oldIndex < 0 || newIndex < 0) return prev;
+      const moving = prev[oldIndex];
+      const ranges = getBlockRanges(prev);
+      const fromBlock = getBlockIndexForFlatIdx(ranges, oldIndex);
+      const toBlock = getBlockIndexForFlatIdx(ranges, newIndex);
+      if (fromBlock < 0 || toBlock < 0) return prev;
+
+      if (moving.type === 'page_break') {
+        if (fromBlock === toBlock) return prev;
+        const blockItems = prev.slice(ranges[fromBlock].start, ranges[fromBlock].end + 1);
+        const without = [...prev.slice(0, ranges[fromBlock].start), ...prev.slice(ranges[fromBlock].end + 1)];
+        const after = getBlockRanges(without.length ? without : []);
+        let insertAt;
+        if (without.length === 0) {
+          insertAt = 0;
+        } else if (toBlock > fromBlock) {
+          const targetIdx = toBlock - 1;
+          insertAt = after[targetIdx] ? after[targetIdx].end + 1 : without.length;
+        } else {
+          insertAt = after[toBlock] ? after[toBlock].start : 0;
+        }
+        const next = [...without.slice(0, insertAt), ...blockItems, ...without.slice(insertAt)];
+        return next.map((q, i) => ({ ...q, order_index: i, _saved: false }));
+      }
+
+      // soal biasa: tolak pindah antar-blok (toast sudah ditangani di pre-check)
+      if (fromBlock !== toBlock) return prev;
+      const next = arrayMove(prev, oldIndex, newIndex);
+      return next.map((q, i) => ({ ...q, order_index: i, _saved: false }));
+    });
+  }, [questions, showToast]);
+
+  const onDragEndFinal = useCallback((event) => {
+    const { active, over } = event;
+    setActiveDragId(null);
+    if (bulkMode) return;
+    if (!active || !over) return;
+    applyDragEnd(String(active.id), String(over.id));
+  }, [applyDragEnd, bulkMode]);
+
   if (loading) {
     return (
       <div className="fb-loading">
@@ -1260,7 +1654,7 @@ export default function FormBuilderPage() {
       {/* Sidebar (shared with dashboard) */}
       {drawerOpen && <div className="db-drawer-backdrop" onClick={() => setDrawerOpen(false)} aria-hidden="true" />}
       <aside className={`db-sidebar ${drawerOpen ? 'open' : ''}`}>
-        <div className="db-logo" onClick={() => { setDrawerOpen(false); navigate('/dashboard', { state: { activeNav: 'dashboard' } }); }} style={{ cursor: 'pointer' }}>
+        <div className="db-logo" onClick={() => { setDrawerOpen(false); navigate('/dashboard'); }} style={{ cursor: 'pointer' }}>
           <div className="db-logo-icon">
             <img src={logoForm4x} alt="Form4x logo" className="db-logo-img" />
           </div>
@@ -1271,26 +1665,26 @@ export default function FormBuilderPage() {
         </div>
 
         <nav className="db-nav">
-          <button className="db-nav-item" onClick={() => { setDrawerOpen(false); navigate('/dashboard', { state: { activeNav: 'dashboard' } }); }}>
+          <button className="db-nav-item" onClick={() => { setDrawerOpen(false); navigate('/dashboard'); }}>
             <svg width="18" height="18" fill="none" viewBox="0 0 24 24" stroke="currentColor" strokeWidth={2}>
               <rect x="3" y="3" width="7" height="7" rx="1" /><rect x="14" y="3" width="7" height="7" rx="1" />
               <rect x="3" y="14" width="7" height="7" rx="1" /><rect x="14" y="14" width="7" height="7" rx="1" />
             </svg>
             <span>Dasbor</span>
           </button>
-          <button className="db-nav-item" onClick={() => { setDrawerOpen(false); navigate('/dashboard', { state: { activeNav: 'template' } }); }}>
+          <button className="db-nav-item" onClick={() => { setDrawerOpen(false); navigate('/dashboard/templat'); }}>
             <svg width="18" height="18" fill="none" viewBox="0 0 24 24" stroke="currentColor" strokeWidth={2}>
               <rect x="3" y="3" width="18" height="18" rx="2" /><path d="M3 9h18M9 21V9" />
             </svg>
             <span>Templat</span>
           </button>
-          <button className="db-nav-item" onClick={() => { setDrawerOpen(false); navigate('/dashboard', { state: { activeNav: 'history' } }); }}>
+          <button className="db-nav-item" onClick={() => { setDrawerOpen(false); navigate('/dashboard/riwayat'); }}>
             <svg width="18" height="18" fill="none" viewBox="0 0 24 24" stroke="currentColor" strokeWidth={2}>
               <polyline points="1 4 1 10 7 10" /><path d="M3.51 15a9 9 0 1 0 .49-4.39" />
             </svg>
             <span>Riwayat</span>
           </button>
-          <button className="db-nav-item" onClick={() => { setDrawerOpen(false); navigate('/dashboard', { state: { activeNav: 'activity' } }); }}>
+          <button className="db-nav-item" onClick={() => { setDrawerOpen(false); navigate('/dashboard/aktivitas'); }}>
             <svg width="18" height="18" fill="none" viewBox="0 0 24 24" stroke="currentColor" strokeWidth={2}>
               <path d="M16 4h2a2 2 0 012 2v14a2 2 0 01-2 2H6a2 2 0 01-2-2V6a2 2 0 012-2h2" />
               <rect x="8" y="2" width="8" height="4" rx="1" />
@@ -1326,7 +1720,7 @@ export default function FormBuilderPage() {
             <button className="fb-hamburger" onClick={() => setDrawerOpen((v) => !v)} aria-label="Toggle menu">
               <svg width="20" height="20" fill="none" viewBox="0 0 24 24" stroke="currentColor" strokeWidth={2}><line x1="3" y1="6" x2="21" y2="6" /><line x1="3" y1="12" x2="21" y2="12" /><line x1="3" y1="18" x2="21" y2="18" /></svg>
             </button>
-            <button className="fb-back-btn" onClick={() => navigate('/dashboard', { state: { reloadTemplates: true } })} aria-label="Back to dashboard">
+            <button className="fb-back-btn" onClick={() => navigate('/dashboard/templat', { state: { reloadTemplates: true } })} aria-label="Back to dashboard">
               <svg width="18" height="18" fill="none" viewBox="0 0 24 24" stroke="currentColor" strokeWidth={2}>
                 <polyline points="15 18 9 12 15 6" />
               </svg>
@@ -1523,6 +1917,17 @@ export default function FormBuilderPage() {
                         </span>
                         <div className="fb-bulk-actions">
                           <button
+                            className="fb-bulk-clear-keys-btn"
+                            onClick={() => requestClearKeys('selected')}
+                            disabled={questions.filter((q)=>bulkSelected.has(getQKey(q)) && supportsCorrectAnswer(q.type) && (q.options||[]).some(o=>o.is_correct)).length===0}
+                            title="Hapus kunci jawaban dari soal terpilih"
+                          >
+                            <svg width="14" height="14" fill="none" viewBox="0 0 24 24" stroke="currentColor" strokeWidth={2}>
+                              <circle cx="12" cy="12" r="10" /><path d="M9 9l6 6M15 9l-6 6" />
+                            </svg>
+                            Hapus kunci ({questions.filter((q)=>bulkSelected.has(getQKey(q)) && supportsCorrectAnswer(q.type) && (q.options||[]).some(o=>o.is_correct)).length})
+                          </button>
+                          <button
                             className="fb-bulk-delete-btn"
                             onClick={handleBulkDelete}
                             disabled={bulkSelected.size === 0}
@@ -1546,11 +1951,20 @@ export default function FormBuilderPage() {
                   </div>
                 )}
 
-                {/* Questions */}
-                {questions.map((q, qIdx) => {
+                {/* Questions — drag reorder via handle kiri (disable saat bulkMode) */}
+                <DndContext
+                  sensors={dragSensors}
+                  collisionDetection={closestCenter}
+                  onDragStart={handleDragStart}
+                  onDragEnd={onDragEndFinal}
+                  onDragCancel={handleDragCancel}
+                >
+                  <SortableContext items={bulkMode ? [] : sortableIds} strategy={verticalListSortingStrategy}>
+                    {questions.map((q, qIdx) => {
                   const qKey = q.id || q._tempId;
                   const isActive = activeQuestion === qKey;
                   const isBulkSelected = bulkSelected.has(qKey);
+                  const dragDisabled = bulkMode;
                   // Section / page_break rendering
                   if (isSection(q.type)) {
                     const sectionNum = questions.filter((x, i) => i <= qIdx && x.type === 'page_break').length;
@@ -1563,8 +1977,8 @@ export default function FormBuilderPage() {
                       return c;
                     })();
                     return (
+                      <SortableRow key={qKey} id={qKey} disabled={dragDisabled} isSection data={{ type: q.type, blockAware: true }}>
                       <div
-                        key={qKey}
                         className={`fb-section-card ${isActive ? 'active' : ''} ${isBulkSelected ? 'bulk-selected' : ''}`}
                         onClick={() => setActiveQuestion(qKey)}
                       >
@@ -1596,11 +2010,12 @@ export default function FormBuilderPage() {
                           <span className="fb-section-hint">Hanya soal di bagian ini yang diacak, antar-bagian tetap berurutan</span>
                         </div>
                       </div>
+                      </SortableRow>
                     );
                   }
                   return (
+                    <SortableRow key={qKey} id={qKey} disabled={dragDisabled} isSection={false} data={{ type: q.type }}>
                     <div
-                      key={qKey}
                       className={`fb-question-card ${isActive ? 'active' : ''} ${isBulkSelected ? 'bulk-selected' : ''}`}
                       onClick={() => setActiveQuestion(qKey)}
                     >
@@ -1769,6 +2184,13 @@ export default function FormBuilderPage() {
 
                       {/* Footer actions */}
                       <div className="fb-question-footer">
+                        {supportsCorrectAnswer(q.type) && (q.options||[]).some((o)=>o.is_correct) && (
+                          <button className="fb-clear-keys-inline-btn" onClick={(e)=>{ e.stopPropagation(); requestClearKeys('single', qIdx); }} title="Hapus kunci jawaban soal ini">
+                            <svg width="14" height="14" fill="none" viewBox="0 0 24 24" stroke="currentColor" strokeWidth={2}><circle cx="12" cy="12" r="10" /><path d="M9 9l6 6M15 9l-6 6" /></svg>
+                            Hapus kunci
+                          </button>
+                        )}
+                        <span style={{flex:1}} />
                         {/* Duplicate */}
                         <button className="fb-q-action-btn" onClick={() => duplicateQuestion(qIdx)} title="Duplikat">
                           <svg width="16" height="16" fill="none" viewBox="0 0 24 24" stroke="currentColor" strokeWidth={2}>
@@ -1794,8 +2216,24 @@ export default function FormBuilderPage() {
                         </div>
                       </div>
                     </div>
+                    </SortableRow>
                   );
-                })}
+                    })}
+                  </SortableContext>
+                  <DragOverlay
+                    dropAnimation={{ duration: 260, easing: 'cubic-bezier(0.22, 1, 0.36, 1)' }}
+                  >
+                    {activeDragItem ? (
+                      <div className="fb-sort-row is-overlay">
+                        <div className={`fb-sort-overlay-card ${activeDragItem.type === 'page_break' ? 'is-section' : ''}`}>
+                          {activeDragItem.type === 'page_break'
+                            ? (activeDragItem.label || 'Bagian')
+                            : `Pertanyaan — ${(activeDragItem.label || '').replace(/<[^>]+>/g, ' ').slice(0, 80) || 'Tanpa judul'}`}
+                        </div>
+                      </div>
+                    ) : null}
+                  </DragOverlay>
+                </DndContext>
 
                 {/* Add Buttons */}
                 <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: '10px' }}>
@@ -1819,6 +2257,21 @@ export default function FormBuilderPage() {
                 <p style={{ fontSize: '11px', color: '#94a3b8', textAlign: 'center', marginTop: '-6px' }}>Gunakan <strong>Tambah Bagian</strong> untuk buat Section 1 = Informasi Pribadi, Section 2 = Soal Ujian. Tiap bagian jadi 1 halaman di Fill.</p>
               </div>
 
+              {formData.status === 'published' && formData.id && (
+              <aside className="fb-share-rail">
+                <ShareCard
+                  variant="rail"
+                  link={formData.id ? getPublicLink() : ''}
+                  qrUrl={formData.qr_code_url}
+                  copied={copiedLink}
+                  hasId={!!formData.id}
+                  onCopy={handleCopyLink}
+                  onViewQr={() => setShowQrModal(true)}
+                  onGenerate={handleGenerateQR}
+                />
+              </aside>
+              )}
+
               {/* Floating actions */}
               <div className="fb-float-actions">
                 <button className="fb-float-btn" onClick={addQuestion} title="Tambah pertanyaan">
@@ -1840,6 +2293,16 @@ export default function FormBuilderPage() {
           {activeTab === 'setelan' && (
             <div className="fb-editor-area">
               <div className="fb-settings-card">
+                <ShareCard
+                  variant="top"
+                  link={formData.id ? getPublicLink() : ''}
+                  qrUrl={formData.qr_code_url}
+                  copied={copiedLink}
+                  hasId={!!formData.id}
+                  onCopy={handleCopyLink}
+                  onViewQr={() => setShowQrModal(true)}
+                  onGenerate={handleGenerateQR}
+                />
                 <h2 className="fb-settings-title">Setelan Formulir</h2>
 
                 {/* Slug */}
@@ -1931,6 +2394,74 @@ export default function FormBuilderPage() {
                         }
                       }}
                     />
+                  </div>
+                </div>
+
+                {/* ===== Tema Tampilan ===== */}
+                <div className="fb-settings-separator">
+                  <span>Tema Tampilan</span>
+                </div>
+
+                <div className="fb-setting-group">
+                  <label className="fb-setting-label">Warna Aksen Form</label>
+                  <p className="fb-setting-row-desc" style={{ margin: '0 0 10px' }}>
+                    Berlaku di halaman pengisi & Preview. Warna lain (hover, badge, tombol) menyesuaikan otomatis.
+                  </p>
+                  <div className="fb-theme-swatches">
+                    {THEME_PRESETS.map((p) => {
+                      const current = themeAccent(formData.theme);
+                      const selected = current === p.accent;
+                      return (
+                        <button
+                          key={p.accent}
+                          type="button"
+                          className={`fb-theme-swatch${selected ? ' selected' : ''}`}
+                          style={{ background: p.accent }}
+                          title={p.name}
+                          aria-label={`Tema ${p.name}`}
+                          aria-pressed={selected}
+                          onClick={() =>
+                            setFormData((prev) => ({
+                              ...prev,
+                              theme: p.accent === DEFAULT_ACCENT ? null : { accent: p.accent },
+                            }))
+                          }
+                        >
+                          {selected && (
+                            <svg width="14" height="14" fill="none" viewBox="0 0 24 24" stroke="#fff" strokeWidth={3}>
+                              <polyline points="20 6 9 17 4 12" />
+                            </svg>
+                          )}
+                        </button>
+                      );
+                    })}
+                    <label className="fb-theme-custom" title="Warna kustom (color picker)">
+                      <input
+                        type="color"
+                        value={themeAccent(formData.theme)}
+                        onChange={(e) =>
+                          setFormData((prev) => ({ ...prev, theme: { accent: e.target.value } }))
+                        }
+                        aria-label="Pilih warna kustom"
+                      />
+                      <span>+</span>
+                    </label>
+                  </div>
+                  <div className="fb-theme-current">
+                    <span
+                      className="fb-theme-current-dot"
+                      style={{ background: themeAccent(formData.theme) }}
+                    />
+                    <code>{normalizeTheme(formData.theme) ? themeAccent(formData.theme) : `${DEFAULT_ACCENT} (default)`}</code>
+                    {normalizeTheme(formData.theme) && (
+                      <button
+                        type="button"
+                        className="fb-theme-reset"
+                        onClick={() => setFormData((prev) => ({ ...prev, theme: null }))}
+                      >
+                        Kembalikan default
+                      </button>
+                    )}
                   </div>
                 </div>
 
@@ -2051,6 +2582,27 @@ export default function FormBuilderPage() {
                   />
                 </div>
 
+                {/* Hapus Kunci Jawaban — global */}
+                <div className="fb-setting-row">
+                  <div>
+                    <p className="fb-setting-row-label">Hapus Kunci Jawaban</p>
+                    <p className="fb-setting-row-desc">
+                      {countQuestionsWithKeys() === 0
+                        ? 'Tidak ada soal dengan kunci jawaban'
+                        : `${countQuestionsWithKeys()} soal punya kunci jawaban • Hapus semua sekaligus (perlu Simpan)`}
+                    </p>
+                  </div>
+                  <button
+                    className="fb-clear-keys-global-btn"
+                    onClick={() => requestClearKeys('all')}
+                    disabled={countQuestionsWithKeys() === 0}
+                    title={countQuestionsWithKeys() === 0 ? 'Tidak ada kunci' : `Hapus ${countQuestionsWithKeys()} kunci`}
+                  >
+                    <svg width="14" height="14" fill="none" viewBox="0 0 24 24" stroke="currentColor" strokeWidth={2}><circle cx="12" cy="12" r="10" /><path d="M9 9l6 6M15 9l-6 6" /></svg>
+                    Hapus semua kunci
+                  </button>
+                </div>
+
                 {/* Date Range */}
                 <div className="fb-setting-group" style={{ marginTop: '22px' }}>
                   <label className="fb-setting-label">Jadwal Buka/Tutup</label>
@@ -2106,28 +2658,6 @@ export default function FormBuilderPage() {
                   </div>
                 )}
 
-                {/* QR Code */}
-                <div className="fb-setting-row" style={{ borderBottom: 'none', marginTop: '8px' }}>
-                  <div>
-                    <p className="fb-setting-row-label">QR Code</p>
-                    <p className="fb-setting-row-desc">Generate QR code untuk dibagikan</p>
-                  </div>
-                  <div style={{ display: 'flex', alignItems: 'center', gap: '12px' }}>
-                    {formData.qr_code_url && (
-                      <button
-                        type="button"
-                        className="fb-qr-btn"
-                        style={{ background: '#f1f5f9', color: '#334155', border: '1px solid #cbd5e1' }}
-                        onClick={() => setShowQrModal(true)}
-                      >
-                        Lihat QR
-                      </button>
-                    )}
-                    <button className="fb-qr-btn" onClick={handleGenerateQR} disabled={!formData.id}>
-                      {formData.qr_code_url ? 'Regenerate QR' : 'Generate QR'}
-                    </button>
-                  </div>
-                </div>
               </div>
             </div>
           )}
@@ -2374,12 +2904,12 @@ export default function FormBuilderPage() {
                         />
                         <div className="fb-import-q-content">
                           <span className="fb-import-q-num">Soal {q.number} {q.errors.length === 0 ? '• Valid' : '• Error'}</span>
-                          <div className="fb-import-q-label">{q.label}</div>
+                          <div className="fb-import-q-label ql-editor" dangerouslySetInnerHTML={{ __html: safeHtml(prepareMathHtml(q.label || '')) }} />
                           {q.options.length > 0 && (
                             <div className="fb-import-q-options">
                               {q.options.map((o) => (
                                 <span key={o.order_index ?? o.label} className={`fb-import-q-opt ${o.is_correct ? 'correct' : ''}`}>
-                                  {String.fromCharCode(65 + o.order_index)}. {o.label}{o.is_correct ? ' ★' : ''}
+                                  {String.fromCharCode(65 + o.order_index)}. <span dangerouslySetInnerHTML={{ __html: safeHtml(prepareMathHtml(o.label || '')) }} />{o.is_correct ? ' ★' : ''}
                                 </span>
                               ))}
                             </div>
@@ -2449,7 +2979,7 @@ export default function FormBuilderPage() {
       )}
 
       {/* QR Code Modal Pop-up */}
-      {showQrModal && formData.qr_code_url && (
+      {showQrModal && formData.id && (
         <div className="fb-modal-overlay" onClick={() => setShowQrModal(false)}>
           <div className="fb-modal-card" onClick={(e) => e.stopPropagation()}>
             <button className="fb-modal-close" onClick={() => setShowQrModal(false)} aria-label="Tutup">
@@ -2462,9 +2992,17 @@ export default function FormBuilderPage() {
             <h3 className="fb-modal-title">QR Code Formulir</h3>
             <p className="fb-modal-subtitle">Pindai kode QR untuk membuka formulir ini di perangkat seluler</p>
 
-            <div className="fb-qr-img-wrapper">
-              <NgrokImage src={formData.qr_code_url} alt="QR Code Form" style={{ width: '190px', height: '190px', display: 'block' }} />
-            </div>
+            {formData.qr_code_url ? (
+              <div className="fb-qr-img-wrapper">
+                <NgrokImage src={formData.qr_code_url} alt="QR Code Form" style={{ width: '190px', height: '190px', display: 'block' }} />
+              </div>
+            ) : (
+              <div className="fb-qr-img-wrapper">
+                <button className="fb-share-btn secondary" onClick={handleGenerateQR}>
+                  Generate QR
+                </button>
+              </div>
+            )}
 
             <div className="fb-share-link-box">
               <span className="fb-share-link-text">{getPublicLink()}</span>
@@ -2474,6 +3012,7 @@ export default function FormBuilderPage() {
             </div>
 
             <div className="fb-modal-actions">
+              {formData.qr_code_url && (
               <button
                 onClick={async () => {
                   try {
@@ -2501,6 +3040,7 @@ export default function FormBuilderPage() {
                 </svg>
                 Unduh QR
               </button>
+              )}
               <a
                 href={getPublicLink()}
                 target="_blank"
@@ -2587,6 +3127,37 @@ export default function FormBuilderPage() {
               <button className="fb-confirm-btn danger" onClick={executeSingleDelete}>
                 <svg width="16" height="16" fill="none" viewBox="0 0 24 24" stroke="currentColor" strokeWidth={2}><polyline points="3 6 5 6 21 6" /><path d="M19 6v14a2 2 0 01-2 2H7a2 2 0 01-2-2V6m3 0V4a2 2 0 012-2h4a2 2 0 012 2v2" /></svg>
                 Hapus
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Hapus Kunci Jawaban — Confirm Modal */}
+      {showClearKeysConfirm && clearKeysTarget && (
+        <div className="fb-confirm-overlay" onClick={() => { setShowClearKeysConfirm(false); setClearKeysTarget(null); }}>
+          <div className="fb-confirm-card" onClick={(e) => e.stopPropagation()}>
+            <button className="fb-confirm-close" onClick={() => { setShowClearKeysConfirm(false); setClearKeysTarget(null); }} aria-label="Tutup">
+              <svg width="16" height="16" fill="none" viewBox="0 0 24 24" stroke="currentColor" strokeWidth={2}><line x1="18" y1="6" x2="6" y2="18" /><line x1="6" y1="6" x2="18" y2="18" /></svg>
+            </button>
+            <div className="fb-confirm-icon" style={{ background: '#fef3c7', color: '#d97706' }}>
+              <svg width="28" height="28" fill="none" viewBox="0 0 24 24" stroke="currentColor" strokeWidth={1.8}><circle cx="12" cy="12" r="10" /><path d="M9 9l6 6M15 9l-6 6" /><path d="M12 8v-4M12 16h.01" /></svg>
+            </div>
+            <h3 className="fb-confirm-title">
+              {clearKeysTarget.mode==='single' ? 'Hapus Kunci Jawaban?' : clearKeysTarget.mode==='selected' ? `Hapus Kunci ${clearKeysTarget.affected} Soal Terpilih?` : `Hapus Semua Kunci Jawaban?`}
+            </h3>
+            <p className="fb-confirm-desc">
+              {clearKeysTarget.mode==='single'
+                ? <>Kunci jawaban pada soal ini akan dihapus. Soal tetap ada, hanya tanda benar yang hilang. Jangan lupa klik <strong>Simpan</strong> untuk menyimpan.</>
+                : clearKeysTarget.mode==='selected'
+                ? <>Kamu akan menghapus kunci jawaban dari <strong>{clearKeysTarget.affected} soal terpilih</strong>. Tidak bisa dibatalkan setelah Simpan.</>
+                : <>Kamu akan menghapus kunci jawaban dari <strong>{clearKeysTarget.affected} soal</strong> sekaligus. Semua soal pilihan akan jadi tanpa kunci. Jangan lupa klik <strong>Simpan</strong>.</>}
+            </p>
+            <div className="fb-confirm-actions">
+              <button className="fb-confirm-btn secondary" onClick={() => { setShowClearKeysConfirm(false); setClearKeysTarget(null); }}>Batal</button>
+              <button className="fb-confirm-btn primary" onClick={executeClearKeys} style={{ background:'#d97706', color:'white' }}>
+                <svg width="16" height="16" fill="none" viewBox="0 0 24 24" stroke="currentColor" strokeWidth={2}><circle cx="12" cy="12" r="10" /><path d="M9 9l6 6M15 9l-6 6" /></svg>
+                Ya, Hapus Kunci
               </button>
             </div>
           </div>

@@ -1,6 +1,7 @@
 import os
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.middleware.gzip import GZipMiddleware
 from fastapi.staticfiles import StaticFiles
 
 from .database import Base, engine
@@ -66,6 +67,7 @@ try:
         def add_column(table: str, column: str, coldef: str):
             if not _column_exists_conn(conn, table, column, dialect):
                 if dialect == "postgresql":
+                    coldef = coldef.replace("DATETIME", "TIMESTAMP")
                     conn.execute(text(f"ALTER TABLE {table} ADD COLUMN IF NOT EXISTS {column} {coldef}"))
                 else:
                     conn.execute(text(f"ALTER TABLE {table} ADD COLUMN {column} {coldef}"))
@@ -76,6 +78,10 @@ try:
 
         if _table_exists_conn(conn, "templates", dialect) and not _column_exists_conn(conn, "templates", "banner_url", dialect):
             conn.execute(text("ALTER TABLE templates ADD COLUMN banner_url VARCHAR;"))
+
+        # Tema fill page (JSON nullable → ADD COLUMN instan di Postgres, tanpa rewrite tabel)
+        add_column("forms", "theme", "JSON")
+        add_column("templates", "theme", "JSON")
 
         if _table_exists_conn(conn, "question_options", dialect) and not _column_exists_conn(conn, "question_options", "is_correct", dialect):
             conn.execute(text("ALTER TABLE question_options ADD COLUMN is_correct BOOLEAN;"))
@@ -94,13 +100,29 @@ try:
             except Exception:
                 pass
 
-        # Setting baru Form Builder
+        # Setting baru Form Builder — FORMS
         add_column("forms", "allow_see_result", "BOOLEAN NOT NULL DEFAULT FALSE")
         add_column("forms", "max_submissions", "INTEGER NOT NULL DEFAULT 1")
         add_column("forms", "require_fullscreen", "BOOLEAN NOT NULL DEFAULT FALSE")
         add_column("forms", "reveal_answers", "BOOLEAN NOT NULL DEFAULT FALSE")
         add_column("forms", "shuffle_questions", "BOOLEAN NOT NULL DEFAULT FALSE")
         add_column("forms", "shuffle_options", "BOOLEAN NOT NULL DEFAULT FALSE")
+
+        # FIX BUG Save as Template: kolom settings yang sama HARUS ada di tabel templates.
+        # Sebelumnya hanya forms yang dimigrasikan → INSERT template dengan settings
+        # selalu gagal (kolom tidak ditemukan) → settings kembali ke default saat
+        # template dibuka/digunakan kembali.
+        # accept_responses di templates: default TRUE (sama dengan forms)
+        add_column("templates", "accept_responses", "BOOLEAN NOT NULL DEFAULT TRUE")
+        add_column("templates", "allow_see_result", "BOOLEAN NOT NULL DEFAULT FALSE")
+        add_column("templates", "max_submissions", "INTEGER NOT NULL DEFAULT 0")
+        add_column("templates", "require_fullscreen", "BOOLEAN NOT NULL DEFAULT FALSE")
+        add_column("templates", "reveal_answers", "BOOLEAN NOT NULL DEFAULT FALSE")
+        add_column("templates", "shuffle_questions", "BOOLEAN NOT NULL DEFAULT FALSE")
+        add_column("templates", "shuffle_options", "BOOLEAN NOT NULL DEFAULT FALSE")
+        add_column("templates", "start_date", "DATETIME")
+        add_column("templates", "end_date", "DATETIME")
+        add_column("templates", "use_join_token", "BOOLEAN NOT NULL DEFAULT FALSE")
         add_column("submissions", "is_cheated", "BOOLEAN NOT NULL DEFAULT FALSE")
         add_column("submissions", "shuffled_order", "JSON")
         add_column("submissions", "shuffled_options", "JSON")
@@ -171,6 +193,24 @@ try:
             except Exception as _e:
                 print(f"[migrate] drop constraint failed: {_e}")
 
+        # Index performa query relasional (forms, submissions, questions, options, answers)
+        indexes_to_create = [
+            ("ix_forms_owner_id", "forms", "(owner_id)"),
+            ("ix_forms_created_at", "forms", "(created_at DESC)"),
+            ("ix_forms_owner_created", "forms", "(owner_id, created_at DESC)"),
+            ("ix_submissions_form_id", "submissions", "(form_id)"),
+            ("ix_submissions_user_id", "submissions", "(user_id)"),
+            ("ix_submissions_started_at", "submissions", "(started_at DESC)"),
+            ("ix_questions_form_id", "questions", "(form_id)"),
+            ("ix_question_options_question_id", "question_options", "(question_id)"),
+            ("ix_answers_submission_id", "answers", "(submission_id)"),
+        ]
+        for idx_name, tbl, cols in indexes_to_create:
+            try:
+                conn.execute(text(f"CREATE INDEX IF NOT EXISTS {idx_name} ON {tbl} {cols}"))
+            except Exception:
+                pass
+
 except Exception as _e:
     print(f"[migrate] auto-migrate failed (akan lanjut, cek manual): {_e}")
     import traceback as _tb
@@ -209,6 +249,7 @@ except Exception as _e:
 
 
 app = FastAPI(title="Form Maker API", version="2.0.0")
+app.add_middleware(GZipMiddleware, minimum_size=1000)
 
 # CORS: baca dari env ALLOWED_ORIGINS (comma-separated), fallback buka untuk ngrok/Vercel
 _allowed_origins_raw = os.getenv("ALLOWED_ORIGINS", "")
