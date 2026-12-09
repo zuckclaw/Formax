@@ -31,8 +31,11 @@ class _DraftPageState extends State<DraftPage> {
     throw Exception(res['message'] ?? 'Gagal memuat draft');
   }
 
-  void _refresh() {
+  Future<void> _refresh() async {
     setState(() => _draftsFuture = _fetchDrafts());
+    try {
+      await _draftsFuture;
+    } catch (_) {}
   }
 
   Future<void> _openDraft(FormModel form) async {
@@ -118,7 +121,7 @@ class _DraftPageState extends State<DraftPage> {
   @override
   Widget build(BuildContext context) {
     return RefreshIndicator(
-      onRefresh: () async => _refresh(),
+      onRefresh: _refresh,
       child: FutureBuilder<List<FormModel>>(
         future: _draftsFuture,
         builder: (context, snapshot) {
@@ -141,19 +144,22 @@ class _DraftPageState extends State<DraftPage> {
   // ─── Header ───────────────────────────────────────────────────────────────
 
   Widget _buildHeader(int count) {
+    final isDark = Theme.of(context).brightness == Brightness.dark;
     return Container(
       width: double.infinity,
       padding: const EdgeInsets.all(20),
       decoration: BoxDecoration(
-        gradient: const LinearGradient(
-          colors: [Color(0xFFB45309), Color(0xFFF59E0B)],
+        gradient: LinearGradient(
+          colors: isDark
+              ? const [Color(0xFF003896), Color(0xFF0053DB)]
+              : const [Color(0xFF0041B2), Color(0xFF0053DB)],
           begin: Alignment.topLeft,
           end: Alignment.bottomRight,
         ),
         borderRadius: BorderRadius.circular(16),
         boxShadow: [
           BoxShadow(
-            color: const Color(0xFFF59E0B).withValues(alpha: 0.25),
+            color: const Color(0xFF0053DB).withValues(alpha: isDark ? 0.35 : 0.25),
             blurRadius: 14,
             offset: const Offset(0, 6),
           ),
@@ -205,6 +211,7 @@ class _DraftPageState extends State<DraftPage> {
   // ─── List ─────────────────────────────────────────────────────────────────
 
   Widget _buildList(List<FormModel> drafts) {
+    final isDark = Theme.of(context).brightness == Brightness.dark;
     return ListView(
       padding: const EdgeInsets.all(16),
       children: [
@@ -212,10 +219,12 @@ class _DraftPageState extends State<DraftPage> {
         const SizedBox(height: 20),
         Row(
           children: [
-            const Icon(
+            Icon(
               Icons.edit_note_rounded,
               size: 18,
-              color: Color(0xFF92400E),
+              color: isDark
+                  ? const Color(0xFF93C5FD)
+                  : const Color(0xFF0053DB),
             ),
             const SizedBox(width: 6),
             Text(
@@ -248,6 +257,7 @@ class _DraftPageState extends State<DraftPage> {
   }
 
   Widget _buildDraftCard(FormModel form) {
+    final isDark = Theme.of(context).brightness == Brightness.dark;
     return InkWell(
       onTap: () => _openDraft(form),
       borderRadius: BorderRadius.circular(12),
@@ -256,7 +266,10 @@ class _DraftPageState extends State<DraftPage> {
         decoration: BoxDecoration(
           color: Theme.of(context).colorScheme.surface,
           borderRadius: BorderRadius.circular(12),
-          border: Border.all(color: const Color(0xFFFDE68A)),
+          border: Border.all(
+              color: isDark
+                  ? const Color(0xFF3A3A5C)
+                  : const Color(0xFFBFDBFE)),
           boxShadow: [
             BoxShadow(
               color: Colors.black.withValues(alpha: 0.04),
@@ -271,12 +284,16 @@ class _DraftPageState extends State<DraftPage> {
               width: 48,
               height: 48,
               decoration: BoxDecoration(
-                color: const Color(0xFFFEF3C7),
+                color: isDark
+                    ? const Color(0x2E0053DB)
+                    : const Color(0xFFEFF6FF),
                 borderRadius: BorderRadius.circular(10),
               ),
-              child: const Icon(
+              child: Icon(
                 Icons.edit_note,
-                color: Color(0xFF92400E),
+                color: isDark
+                    ? const Color(0xFF93C5FD)
+                    : const Color(0xFF0053DB),
                 size: 24,
               ),
             ),
@@ -298,17 +315,21 @@ class _DraftPageState extends State<DraftPage> {
                   const SizedBox(height: 4),
                   Row(
                     children: [
-                      const Icon(
+                      Icon(
                         Icons.schedule_rounded,
                         size: 13,
-                        color: Color(0xFFB45309),
+                        color: isDark
+                            ? const Color(0xFF93C5FD)
+                            : const Color(0xFF0053DB),
                       ),
                       const SizedBox(width: 4),
                       Text(
                         'Diperbarui ${_formatDate(form.createdAt)}',
-                        style: const TextStyle(
+                        style: TextStyle(
                           fontSize: 12,
-                          color: Color(0xFF92400E),
+                          color: isDark
+                              ? const Color(0xFF93C5FD)
+                              : const Color(0xFF0053DB),
                         ),
                       ),
                     ],
@@ -322,15 +343,19 @@ class _DraftPageState extends State<DraftPage> {
                           vertical: 3,
                         ),
                         decoration: BoxDecoration(
-                          color: const Color(0xFFFEF3C7),
+                          color: isDark
+                              ? const Color(0x2E0053DB)
+                              : const Color(0xFFEFF6FF),
                           borderRadius: BorderRadius.circular(12),
                         ),
-                        child: const Text(
+                        child: Text(
                           'Draft',
                           style: TextStyle(
                             fontSize: 10,
                             fontWeight: FontWeight.w600,
-                            color: Color(0xFF92400E),
+                            color: isDark
+                                ? const Color(0xFF93C5FD)
+                                : const Color(0xFF0053DB),
                           ),
                         ),
                       ),
@@ -371,6 +396,7 @@ class _DraftPageState extends State<DraftPage> {
   // ─── Empty state ──────────────────────────────────────────────────────────
 
   Widget _buildEmptyState() {
+    final isDark = Theme.of(context).brightness == Brightness.dark;
     return LayoutBuilder(
       builder: (context, constraints) {
         return SingleChildScrollView(
@@ -392,14 +418,18 @@ class _DraftPageState extends State<DraftPage> {
                         width: 110,
                         height: 110,
                         decoration: BoxDecoration(
-                          color: const Color(0xFFFEF3C7).withValues(alpha: 0.6),
+                          color: isDark
+                              ? const Color(0x2E0053DB)
+                              : const Color(0xFFEFF6FF),
                           shape: BoxShape.circle,
                         ),
                       ),
-                      const Icon(
+                      Icon(
                         Icons.drafts_outlined,
                         size: 72,
-                        color: Color(0xFFF59E0B),
+                        color: isDark
+                            ? const Color(0xFF60A5FA)
+                            : const Color(0xFF0053DB),
                       ),
                     ],
                   ),
@@ -441,7 +471,7 @@ class _DraftPageState extends State<DraftPage> {
                     icon: const Icon(Icons.add, size: 18),
                     label: const Text('Buat Formulir'),
                     style: FilledButton.styleFrom(
-                      backgroundColor: const Color(0xFF1E40AF),
+                      backgroundColor: const Color(0xFF0053DB),
                       foregroundColor: Colors.white,
                       padding: const EdgeInsets.symmetric(
                         horizontal: 20,

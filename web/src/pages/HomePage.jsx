@@ -1,8 +1,9 @@
 import { Link, useNavigate } from 'react-router-dom';
-import logoForm4x from '../assets/logo_form4x.png';
-import ThemeToggle from '../components/ThemeToggle';
+
 import InteractiveCubeBackground from '../components/InteractiveCubeBackground';
 import LandingNav from '../components/LandingNav';
+import LandingFooter from '../components/LandingFooter';
+import useAuthStatus from '../hooks/useAuthStatus';
 import { getValidToken } from '../utils/authStorage';
 import '../styles/landing.css';
 
@@ -20,10 +21,11 @@ function FeatureCard({ icon, title, desc }) {
 /* ─── Main HomePage ─── */
 const HomePage = () => {
   const navigate = useNavigate()
+  // Auth state ASLI project (sama seperti PrivateRoute): getValidToken().
+  // Berlaku untuk login session maupun remember-me.
+  const isAuthenticated = useAuthStatus()
   const handleCtaClick = (e) => {
-    const token = getValidToken()
-    const isRemembered = localStorage.getItem('auth_remember') === 'true'
-    if (token && isRemembered) {
+    if (getValidToken()) {
       e.preventDefault()
       navigate('/dashboard')
     }
@@ -161,7 +163,11 @@ const HomePage = () => {
             </p>
           </div>
           <div className="hp-platform-row">
-            <div className="hp-platform-card">
+            <Link
+              to="/dashboard"
+              className="hp-platform-card hp-platform-card-link"
+              title="Buka dashboard"
+            >
               <div className="hp-platform-icon">
                 <svg width="32" height="32" fill="none" viewBox="0 0 24 24" stroke="#2563eb" strokeWidth={1.8}>
                   <circle cx="12" cy="12" r="10" />
@@ -172,9 +178,9 @@ const HomePage = () => {
               <h3 className="hp-platform-name">Web Browser</h3>
               <p className="hp-platform-desc">Akses langsung dari semua browser tanpa perlu instalasi aplikasi tambahan.</p>
               <span className="hp-platform-badge hp-badge-outline-blue">Instant Access</span>
-            </div>
+            </Link>
             <a
-              href="https://github.com/zuckclaw/Formax/releases/download/v1.0.0/app-release.apk"
+              href="https://github.com/zuckclaw/Formax/releases/download/v1.0.8/form4x.apk"
               target="_blank"
               rel="noopener noreferrer"
               className="hp-platform-card hp-platform-card-link"
@@ -199,7 +205,8 @@ const HomePage = () => {
         </div>
       </section>
 
-      {/* ── CTA ── */}
+      {/* ── CTA ── hanya untuk guest; disembunyikan saat sudah login */}
+      {!isAuthenticated && (
       <section id="cara-pakai" className="hp-cta">
         <div className="hp-cta-inner">
           <h2 className="hp-cta-title">Siap Memulai Form Pertama Anda?</h2>
@@ -211,26 +218,10 @@ const HomePage = () => {
           </Link>
         </div>
       </section>
+      )}
 
       {/* ── FOOTER ── */}
-      <footer className="hp-footer">
-        <div className="hp-footer-inner">
-          <div className="hp-footer-top">
-            <div className="hp-footer-brand-wrap">
-              <span className="hp-footer-brand">Form4x</span>
-              <p className="hp-footer-tagline">Tempat membuat Form Terlengkap & Terpercaya.</p>
-            </div>
-            <div className="hp-footer-links">
-              <Link to="/">Beranda</Link>
-              <Link to="/tentang">Tentang</Link>
-              <Link to="/cara-pakai">Cara Pakai</Link>
-              <Link to="/auth">Login</Link>
-            </div>
-          </div>
-          <div className="hp-footer-divider" />
-          <p className="hp-footer-copy">© 2026 Form4x. All rights reserved.</p>
-        </div>
-      </footer>
+      <LandingFooter />
     </div>
   );
 };

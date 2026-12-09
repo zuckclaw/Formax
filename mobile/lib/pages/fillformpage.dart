@@ -1,13 +1,15 @@
 import 'dart:async';
 import 'dart:convert';
-import 'dart:typed_data';
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import 'package:http/http.dart' as http;
 import '../services/api_service.dart';
 import '../widgets/ngrok_image.dart';
 import '../widgets/rich_text_view.dart';
 import 'package:image_picker/image_picker.dart';
 import 'package:file_picker/file_picker.dart';
+import '../models/activity_model.dart';
+import 'submission_result_page.dart';
 
 // Model dipindah ke fill_form/models/fill_form_models.dart (Tahap 1).
 // import: agar file ini sendiri tetap mengenal FormData/Question.
@@ -43,7 +45,8 @@ class FillFormPage extends StatefulWidget {
   State<FillFormPage> createState() => _FillFormPageState();
 }
 
-class _FillFormPageState extends State<FillFormPage> {
+class _FillFormPageState extends State<FillFormPage>
+    with WidgetsBindingObserver {
   // States
   bool _isLoading = true;
   String? _errorMsg;
@@ -51,6 +54,17 @@ class _FillFormPageState extends State<FillFormPage> {
   String? _submissionId;
   bool _isSubmitted = false;
   bool _isSubmitting = false;
+  bool _loadingResult = false;
+
+  // Anti-cheat fullscreen (parity web require_fullscreen):
+  // - Form dengan require_fullscreen wajib mulai via intro "Mulai" (immersive).
+  // - Keluar aplikasi (AppLifecycle paused/inactive/detached) saat ujian
+  //   berjalan → tandai curang SEKALI via POST flag-cheated (seperti web
+  //   fullscreenchange/visibilitychange → flagCheated).
+  bool _isCheated = false;
+  bool _cheatedFlagSent = false;
+  bool _fullscreenStarted = false;
+  bool _showFullscreenIntro = false;
 
   // Answers: { questionId: { "answer_text": ..., "answer_options": [...] } }
   final Map<String, Map<String, dynamic>> _answers = {};
@@ -69,29 +83,6 @@ class _FillFormPageState extends State<FillFormPage> {
   bool _showJoinTokenDialog = false;
   final TextEditingController _joinTokenController = TextEditingController();
   String? _joinTokenError;
-
-  // Mode pratinjau pemilik: pembuka form adalah owner-nya. Ditampilkan
-  // read-only tanpa join/submit sehingga tidak tercatat sebagai responden
-  // (tidak muncul di Aktivitas Saya, tidak makan kuota max_submissions,
-  // tidak mengunci edit soal via 409). Parity perilaku web: owner yang
-  // membuka link sendiri tidak menjadi "aktivitas pengisian".
-  bool _isOwnerPreview = false;
-
-  /// True jika user login saat ini adalah pemilik [formData].
-  /// Gagal mengambil profil → false (fail-open ke alur normal).
-  Future<bool> _isOwnerOf(FormData formData, String? token) async {
-    try {
-      if (token == null) return false;
-      final ownerId = formData.ownerId;
-      if (ownerId == null || ownerId.isEmpty) return false;
-      final me = await ApiService.getMe();
-      if (me['success'] != true || me['data'] is! Map) return false;
-      final myId = (me['data'] as Map)['id']?.toString();
-      return myId != null && myId.isNotEmpty && myId == ownerId;
-    } catch (_) {
-      return false;
-    }
-  }
 
   // Countdown timer (form dengan end_date/jadwal)
   Timer? _countdownTimer;
@@ -114,11 +105,72 @@ class _FillFormPageState extends State<FillFormPage> {
   @override
   void initState() {
     super.initState();
+    WidgetsBinding.instance.addObserver(this);
     _loadForm();
   }
 
   @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    super.didChangeAppLifecycleState(state);
+    // Mobile setara web visibilitychange/fullscreenchange: user keluar
+    // aplikasi (home, recent-app, pindah aplikasi, layar mati) saat ujian
+    // fullscreen berjalan dianggap keluar fullscreen → tandai curang.
+    if (state == AppLifecycleState.paused ||
+        state == AppLifecycleState.inactive ||
+        state == AppLifecycleState.detached ||
+        state == AppLifecycleState.hidden) {
+      _handleAntiCheatTrigger();
+    }
+  }
+
+  /// Tandai curang sekali (parity web handleFullscreenExit).
+  Future<void> _handleAntiCheatTrigger() async {
+    if (_cheatedFlagSent || _isSubmitted || _isSubmitting) return;
+    if (_formData?.requireFullscreen != true) return;
+    if (!_fullscreenStarted || _submissionId == null) return;
+    _cheatedFlagSent = true;
+    if (mounted) setState(() => _isCheated = true);
+    try {
+      await ApiService.flagCheated(_submissionId!);
+    } catch (_) {
+      // best-effort seperti web (.catch(() => {})) — banner lokal tetap tampil
+    }
+    if (mounted) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(
+          content: Text(
+              'Keluar aplikasi terdeteksi — submission ditandai curang. Kamu tetap bisa melanjutkan.'),
+          backgroundColor: Colors.red,
+          duration: Duration(seconds: 4),
+        ),
+      );
+    }
+  }
+
+  /// Masuk mode layar penuh imersif (parity web enterFullscreen).
+  Future<void> _enterFullscreen() async {
+    setState(() {
+      _fullscreenStarted = true;
+      _showFullscreenIntro = false;
+    });
+    try {
+      await SystemChrome.setEnabledSystemUIMode(SystemUiMode.immersiveSticky);
+    } catch (_) {
+      // best-effort — lanjut walau System UI gagal disembunyikan
+    }
+  }
+
+  /// Keluar mode imersif — dipanggil saat submit / dispose.
+  Future<void> _exitFullscreenMode() async {
+    try {
+      await SystemChrome.setEnabledSystemUIMode(SystemUiMode.edgeToEdge);
+    } catch (_) {}
+  }
+
+  @override
   void dispose() {
+    WidgetsBinding.instance.removeObserver(this);
+    _exitFullscreenMode();
     _joinTokenController.dispose();
     _countdownTimer?.cancel();
     for (var c in _textCtrls.values) {
@@ -133,10 +185,11 @@ class _FillFormPageState extends State<FillFormPage> {
   // ── Countdown helper ──────────────────────────────────────
   DateTime? _parseEndDate(String? s) {
     if (s == null || s.isEmpty) return null;
-    final dt = DateTime.tryParse(s);
+    final normalized = s.trim().replaceFirst(' ', 'T');
+    final dt = DateTime.tryParse(normalized);
     if (dt == null) return null;
-    // Naik ISO tanpa info zona (mis. dari mobile) dianggap waktu lokal.
-    if (!s.contains('Z') && !s.contains('+')) return dt;
+    // Naik ISO tanpa info zona (mis. dari mobile/web) dianggap waktu lokal.
+    if (!normalized.contains('Z') && !normalized.contains('+')) return dt;
     return dt.toLocal();
   }
 
@@ -164,8 +217,6 @@ class _FillFormPageState extends State<FillFormPage> {
   }
 
   Future<void> _autoSubmitOnTimeout() async {
-    // Mode pratinjau pemilik: tidak ada submission → abaikan timer.
-    if (_isOwnerPreview) return;
     if (_hasAttemptedAutoSubmit || _isSubmitted || _isSubmitting) return;
     _hasAttemptedAutoSubmit = true;
 
@@ -244,19 +295,24 @@ class _FillFormPageState extends State<FillFormPage> {
     }
 
     try {
-      // Login optional: kalau ada token dipakai, kalau tidak pakai identitas anonim
+      // FAIL-CLOSED (anti-anonim, parity web PrivateRoute /f/:slug):
+      // halaman form WAJIB dibuka dengan sesi login. Tanpa token →
+      // bersihkan state + kembali ke Login, JANGAN lanjut sebagai anonim.
       final token = await ApiService.getToken();
+      if (token == null || token.isEmpty) {
+        await ApiService.forceLogout();
+        return;
+      }
       final respondentKey = await ApiService.getRespondentKey();
 
-      // 1. Fetch form data by slug (publik — boleh tanpa login)
-      final formResponse = await http.get(
+      // 1. Fetch form data by slug
+      final formResponse = await ApiService.client.get(
         Uri.parse('${ApiService.baseUrl}/forms/public/${widget.slug}'),
-        headers: {
-          'Content-Type': 'application/json',
-          'X-Respondent-Key': respondentKey,
-          if (token != null) 'Authorization': 'Bearer $token',
-        },
-      );
+        headers: ApiService.defaultHeaders(
+          token: token,
+          respondentKey: respondentKey,
+        ),
+      ).timeout(const Duration(seconds: 15));
 
       if (!mounted) return;
       if (formResponse.statusCode != 200) {
@@ -264,6 +320,13 @@ class _FillFormPageState extends State<FillFormPage> {
         final detail = (decoded is Map && decoded['detail'] != null)
             ? decoded['detail'].toString()
             : 'Form tidak ditemukan (${formResponse.statusCode})';
+        // 401/403 sesi invalid (backend: "Token tidak valid atau
+        // kadaluarsa") → sesi mati → force logout, bukan error biasa.
+        if (_isSessionAuthFailure(
+            formResponse.statusCode, decoded, detail)) {
+          await ApiService.forceLogout();
+          return;
+        }
         setState(() {
           _errorMsg = detail;
           _isLoading = false;
@@ -280,28 +343,50 @@ class _FillFormPageState extends State<FillFormPage> {
       if (!mounted) return;
       setState(() {
         _formData = formData;
-        _isOwnerPreview = false;
       });
       _startCountdown();
 
-      // 2. Pemilik form → mode pratinjau (TANPA join): tidak membuat
-      // submission sehingga tidak tercatat di Aktivitas Saya.
-      if (await _isOwnerOf(formData, token)) {
-        if (!mounted) return;
-        setState(() => _isOwnerPreview = true);
-        _startCountdown();
-        return;
-      }
-
+      // Parity web: pemilik BOLEH mengisi form sendiri (join + submit normal).
+      // Backend tidak melarang owner join, jadi mobile jangan memblokir.
       // 3. Try joining the form (auto-join if no token required)
       await _joinForm(token, null);
       _startCountdown();
     } catch (e) {
       if (!mounted) return;
+      // Fail-closed: backend tak terjangkau (mati/timeout/refused) saat
+      // membuka form → sesi tak bisa divalidasi → force logout.
+      if (_isTransportFailure(e)) {
+        await ApiService.forceLogout();
+        return;
+      }
       setState(() => _errorMsg = 'Terjadi kesalahan: ${e.toString()}');
     } finally {
       if (mounted) setState(() => _isLoading = false);
     }
+  }
+
+  /// True jika error adalah kegagalan transport (backend down/timeout).
+  static bool _isTransportFailure(Object e) {
+    final s = e.toString().toLowerCase();
+    return e is TimeoutException ||
+        s.contains('socketexception') ||
+        s.contains('failed host lookup') ||
+        s.contains('connection refused') ||
+        s.contains('connection closed') ||
+        s.contains('network is unreachable') ||
+        s.contains('connection timed out');
+  }
+
+  /// True jika status/detail menunjukkan SESI invalid (bukan error form).
+  /// Cermin matcher backend 401 "Token tidak valid atau kadaluarsa".
+  static bool _isSessionAuthFailure(
+      int statusCode, dynamic decoded, String detail) {
+    if (statusCode != 401 && statusCode != 403) return false;
+    final d = detail.toLowerCase();
+    return d.contains('tidak valid') ||
+        d.contains('kadaluarsa') ||
+        d.contains('unauthorized') ||
+        d.contains('silakan login');
   }
 
   Future<void> _joinForm(String? token, String? joinToken) async {
@@ -312,15 +397,14 @@ class _FillFormPageState extends State<FillFormPage> {
       }
 
       final respondentKey = await ApiService.getRespondentKey();
-      final response = await http.post(
+      final response = await ApiService.client.post(
         Uri.parse('${ApiService.baseUrl}/forms/public/${widget.slug}/join'),
-        headers: {
-          'Content-Type': 'application/json',
-          'X-Respondent-Key': respondentKey,
-          if (token != null) 'Authorization': 'Bearer $token',
-        },
+        headers: ApiService.defaultHeaders(
+          token: token,
+          respondentKey: respondentKey,
+        ),
         body: jsonEncode(body),
-      );
+      ).timeout(const Duration(seconds: 15));
 
       if (!mounted) return;
       if (response.statusCode == 200 || response.statusCode == 201) {
@@ -336,6 +420,20 @@ class _FillFormPageState extends State<FillFormPage> {
           _joinTokenError = null;
         });
 
+        // Parity web: submission yang sudah ditandai curang tetap tampil + banner.
+        if (subJson['is_cheated'] == true) {
+          if (!mounted) return;
+          setState(() {
+            _isCheated = true;
+            _cheatedFlagSent = true;
+          });
+        } else if (_formData?.requireFullscreen == true &&
+            subJson['submitted_at'] == null) {
+          // Parity web: form fullscreen wajib mulai via intro overlay.
+          if (!mounted) return;
+          setState(() => _showFullscreenIntro = true);
+        }
+
         // Check if already submitted
         if (subJson['submitted_at'] != null) {
           if (!mounted) return;
@@ -348,6 +446,14 @@ class _FillFormPageState extends State<FillFormPage> {
             : 'Gagal memulai form (${response.statusCode})';
         final lowerDetail = detail.toLowerCase();
 
+        // Fail-closed DULU: 401/403 sesi ("Token tidak valid atau
+        // kadaluarsa") bukan join-token form ("Token salah atau belum
+        // diisi"). Sesi mati → logout, jangan tampilkan dialog token.
+        if (_isSessionAuthFailure(
+            response.statusCode, decoded, detail)) {
+          await ApiService.forceLogout();
+          return;
+        }
         if (lowerDetail.contains('token') || (_formData?.requireJoinToken == true)) {
           setState(() {
             _showJoinTokenDialog = true;
@@ -361,13 +467,17 @@ class _FillFormPageState extends State<FillFormPage> {
       }
     } catch (e) {
       if (!mounted) return;
+      // Fail-closed: join gagal karena transport → force logout.
+      if (_isTransportFailure(e)) {
+        await ApiService.forceLogout();
+        return;
+      }
       setState(() => _errorMsg = 'Gagal terhubung ke server');
     }
   }
 
   Future<bool> _saveAnswer(String questionId) async {
-    // Mode pratinjau pemilik: jawaban hanya lokal, tidak autosave ke server.
-    if (_isOwnerPreview || _submissionId == null) return false;
+    if (_submissionId == null) return false;
 
     final token = await ApiService.getToken();
     final answer = _answers[questionId];
@@ -375,20 +485,19 @@ class _FillFormPageState extends State<FillFormPage> {
 
     try {
       final respondentKey = await ApiService.getRespondentKey();
-      final response = await http.put(
+      final response = await ApiService.client.put(
         Uri.parse('${ApiService.baseUrl}/submissions/$_submissionId/answers'),
-        headers: {
-          'Content-Type': 'application/json',
-          'X-Respondent-Key': respondentKey,
-          if (token != null) 'Authorization': 'Bearer $token',
-        },
+        headers: ApiService.defaultHeaders(
+          token: token,
+          respondentKey: respondentKey,
+        ),
         body: jsonEncode({
           'question_id': questionId,
           'answer_text': answer['answer_text'],
           'answer_options': answer['answer_options'],
           'file_url': answer['file_url'],
         }),
-      );
+      ).timeout(const Duration(seconds: 10));
       return response.statusCode == 200 || response.statusCode == 201;
     } catch (_) {
       // Auto-save gagal silent — user tetap bisa lanjut isi
@@ -397,18 +506,6 @@ class _FillFormPageState extends State<FillFormPage> {
   }
 
   Future<void> _submitForm() async {
-    // Mode pratinjau pemilik: tidak ada submission → tidak bisa submit.
-    if (_isOwnerPreview) {
-      if (mounted) {
-        ScaffoldMessenger.of(context).showSnackBar(
-          const SnackBar(
-            content: Text(
-                'Mode pratinjau pemilik — jawaban tidak dikirim. Uji pengisian tanpa login atau dengan akun lain.'),
-          ),
-        );
-      }
-      return;
-    }
     if (_submissionId == null) {
       if (mounted) setState(() => _isSubmitted = true);
       return;
@@ -427,18 +524,19 @@ class _FillFormPageState extends State<FillFormPage> {
       final token = await ApiService.getToken();
       final respondentKey = await ApiService.getRespondentKey();
 
-      final response = await http.post(
+      final response = await ApiService.client.post(
         Uri.parse('${ApiService.baseUrl}/submissions/$_submissionId/submit'),
-        headers: {
-          'Content-Type': 'application/json',
-          'X-Respondent-Key': respondentKey,
-          if (token != null) 'Authorization': 'Bearer $token',
-        },
-      );
+        headers: ApiService.defaultHeaders(
+          token: token,
+          respondentKey: respondentKey,
+        ),
+      ).timeout(const Duration(seconds: 15));
 
       if (!mounted) return;
       if (response.statusCode == 200) {
         _countdownTimer?.cancel();
+        // Parity web: keluar fullscreen setelah submit selesai.
+        await _exitFullscreenMode();
         setState(() => _isSubmitted = true);
       } else {
         final decoded = _safeJsonDecode(response.body);
@@ -636,23 +734,72 @@ class _FillFormPageState extends State<FillFormPage> {
   }
 
   PreferredSizeWidget _buildAppBar() {
+    final isDark = Theme.of(context).brightness == Brightness.dark;
+    final fgColor = isDark
+        ? Theme.of(context).colorScheme.onSurface
+        : const Color(0xFF374151);
+
     return AppBar(
-      backgroundColor: const Color(0xFFB4C5D4),
+      backgroundColor: isDark
+          ? Theme.of(context).colorScheme.surface
+          : const Color(0xFFB4C5D4),
       elevation: 0,
       leading: IconButton(
-        icon: const Icon(Icons.arrow_back, color: Color(0xFF374151)),
+        icon: Icon(Icons.arrow_back, color: fgColor),
         onPressed: () => Navigator.pop(context),
       ),
       title: Text(
         RichTextView.stripHtml(_formData?.title ?? 'Memuat Form...'),
-        style: const TextStyle(
-          color: Color(0xFF374151),
+        maxLines: 1,
+        overflow: TextOverflow.ellipsis,
+        style: TextStyle(
+          color: fgColor,
           fontWeight: FontWeight.bold,
           fontSize: 18,
         ),
       ),
-      centerTitle: true,
+      centerTitle: false,
       actions: [
+        if (_timeLeft > Duration.zero)
+          Padding(
+            padding: const EdgeInsets.symmetric(vertical: 10, horizontal: 4),
+            child: Container(
+              padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 4),
+              decoration: BoxDecoration(
+                color: _timeLeft < const Duration(minutes: 1)
+                    ? const Color(0xFFDC2626)
+                    : const Color(0xFF059669),
+                borderRadius: BorderRadius.circular(16),
+                boxShadow: [
+                  BoxShadow(
+                    color: Colors.black.withValues(alpha: 0.1),
+                    blurRadius: 4,
+                    offset: const Offset(0, 2),
+                  ),
+                ],
+              ),
+              child: Row(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  const Icon(
+                    Icons.timer_outlined,
+                    size: 15,
+                    color: Colors.white,
+                  ),
+                  const SizedBox(width: 4),
+                  Text(
+                    _formatCountdown(_timeLeft),
+                    style: const TextStyle(
+                      fontSize: 13,
+                      fontWeight: FontWeight.bold,
+                      color: Colors.white,
+                      fontFeatures: [FontFeature.tabularFigures()],
+                    ),
+                  ),
+                ],
+              ),
+            ),
+          ),
         IconButton(
           tooltip: 'Zoom (${(_zoom * 100).round()}%)',
           icon: const Icon(Icons.zoom_in, color: Color(0xFF374151)),
@@ -661,8 +808,7 @@ class _FillFormPageState extends State<FillFormPage> {
         IconButton(
           tooltip: _showBookmarkedOnly
               ? 'Tampilkan semua soal'
-              : 'Tampilkan soal yang ditandai',
-          icon: Icon(
+              : 'Tampilkan soal yang ditandai',          icon: Icon(
             _showBookmarkedOnly ? Icons.filter_alt : Icons.bookmarks_outlined,
             color: _showBookmarkedOnly
                 ? const Color(0xFFB45309)
@@ -687,7 +833,104 @@ class _FillFormPageState extends State<FillFormPage> {
             });
           },
         ),
+        // Info akun (parity web profile popover: nama, email, status).
+        IconButton(
+          tooltip: 'Info akun',
+          icon: const Icon(Icons.account_circle_outlined,
+              color: Color(0xFF374151)),
+          onPressed: _showAccountSheet,
+        ),
       ],
+    );
+  }
+
+  /// Bottom sheet info akun responden (nama, email, status login).
+  Future<void> _showAccountSheet() async {
+    final res = await ApiService.getMe();
+    if (!mounted) return;
+    String name = 'Pengguna';
+    String email = '-';
+    if (res['success'] == true && res['data'] is Map) {
+      final data = Map<String, dynamic>.from(res['data'] as Map);
+      name = (data['full_name'] ?? 'Pengguna').toString();
+      email = (data['email'] ?? '-').toString();
+    }
+    if (!mounted) return;
+    showModalBottomSheet(
+      context: context,
+      shape: const RoundedRectangleBorder(
+        borderRadius: BorderRadius.vertical(top: Radius.circular(20)),
+      ),
+      builder: (ctx) {
+        final cs = Theme.of(ctx).colorScheme;
+        return SafeArea(
+          child: Padding(
+            padding: const EdgeInsets.fromLTRB(20, 12, 20, 24),
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                Container(
+                  width: 40,
+                  height: 4,
+                  decoration: BoxDecoration(
+                    color: cs.outlineVariant,
+                    borderRadius: BorderRadius.circular(2),
+                  ),
+                ),
+                const SizedBox(height: 16),
+                CircleAvatar(
+                  radius: 30,
+                  backgroundColor: const Color(0xFF1E40AF),
+                  child: Text(
+                    name.isNotEmpty ? name[0].toUpperCase() : '?',
+                    style: const TextStyle(
+                      color: Colors.white,
+                      fontSize: 24,
+                      fontWeight: FontWeight.bold,
+                    ),
+                  ),
+                ),
+                const SizedBox(height: 12),
+                Text(
+                  name,
+                  style: TextStyle(
+                    fontSize: 17,
+                    fontWeight: FontWeight.bold,
+                    color: cs.onSurface,
+                  ),
+                ),
+                const SizedBox(height: 4),
+                Text(
+                  email,
+                  style: TextStyle(fontSize: 13, color: cs.onSurfaceVariant),
+                ),
+                const SizedBox(height: 8),
+                Container(
+                  padding:
+                      const EdgeInsets.symmetric(horizontal: 12, vertical: 6),
+                  decoration: BoxDecoration(
+                    color: const Color(0xFF059669).withValues(alpha: 0.12),
+                    borderRadius: BorderRadius.circular(20),
+                  ),
+                  child: const Row(
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      Icon(Icons.verified_outlined,
+                          size: 14, color: Color(0xFF059669)),
+                      SizedBox(width: 6),
+                      Text(
+                        'Masuk sebagai responden',
+                        style: TextStyle(
+                            fontSize: 12, color: Color(0xFF059669)),
+                      ),
+                    ],
+                  ),
+                ),
+              ],
+            ),
+          ),
+        );
+      },
     );
   }
 
@@ -779,13 +1022,20 @@ class _FillFormPageState extends State<FillFormPage> {
       return _buildJoinTokenForm();
     }
 
+    // Parity web: form fullscreen wajib mulai via intro overlay.
+    if (_showFullscreenIntro &&
+        _formData?.requireFullscreen == true &&
+        !_isSubmitted) {
+      return _buildFullscreenIntro();
+    }
+
     // Already submitted
     if (_isSubmitted) {
       return _buildSubmittedState();
     }
 
-    // Form content (responden join ATAU pemilik pratinjau)
-    if (_formData != null && (_submissionId != null || _isOwnerPreview)) {
+    // Form content (responden join — termasuk pemilik, parity web)
+    if (_formData != null && _submissionId != null) {
       return _buildFormContent();
     }
 
@@ -805,22 +1055,26 @@ class _FillFormPageState extends State<FillFormPage> {
             Container(
               padding: const EdgeInsets.all(20),
               decoration: BoxDecoration(
-                color: const Color(0xFFFEE2E2),
+                color: Theme.of(context).brightness == Brightness.dark
+                    ? const Color(0x2EEF4444)
+                    : const Color(0xFFFEE2E2),
                 borderRadius: BorderRadius.circular(50),
               ),
-              child: const Icon(
+              child: Icon(
                 Icons.error_outline,
                 size: 48,
-                color: Color(0xFFDC2626),
+                color: Theme.of(context).brightness == Brightness.dark
+                    ? const Color(0xFFFCA5A5)
+                    : const Color(0xFFDC2626),
               ),
             ),
             const SizedBox(height: 24),
             Text(
               _errorMsg!,
               textAlign: TextAlign.center,
-              style: const TextStyle(
+              style: TextStyle(
                 fontSize: 16,
-                color: Color(0xFF374151),
+                color: Theme.of(context).colorScheme.onSurface,
                 fontWeight: FontWeight.w500,
               ),
             ),
@@ -883,60 +1137,79 @@ class _FillFormPageState extends State<FillFormPage> {
                 ),
               ),
               const SizedBox(height: 20),
-              const Text(
+              Text(
                 'Token Diperlukan',
                 style: TextStyle(
                   fontSize: 20,
                   fontWeight: FontWeight.bold,
-                  color: Color(0xFF1F2937),
+                  color: Theme.of(context).colorScheme.onSurface,
                 ),
               ),
               const SizedBox(height: 8),
               Text(
                 'Form "${RichTextView.stripHtml(_formData?.title ?? '')}" membutuhkan token untuk diakses.',
                 textAlign: TextAlign.center,
-                style: const TextStyle(fontSize: 14, color: Color(0xFF6B7280)),
+                style: TextStyle(
+                    fontSize: 14,
+                    color: Theme.of(context).colorScheme.onSurfaceVariant),
               ),
               const SizedBox(height: 24),
-              TextField(
-                controller: _joinTokenController,
-                textAlign: TextAlign.center,
-                style: const TextStyle(
-                  fontSize: 18,
-                  letterSpacing: 4,
-                  fontWeight: FontWeight.bold,
-                ),
-                decoration: InputDecoration(
-                  hintText: 'Masukkan Token',
-                  hintStyle: const TextStyle(
-                    letterSpacing: 1,
-                    fontWeight: FontWeight.normal,
+              Builder(builder: (context) {
+                final isDark =
+                    Theme.of(context).brightness == Brightness.dark;
+                return TextField(
+                  controller: _joinTokenController,
+                  textAlign: TextAlign.center,
+                  // Warna ketikan eksplisit: hitam di terang, terang di gelap.
+                  style: TextStyle(
+                    fontSize: 18,
+                    letterSpacing: 4,
+                    fontWeight: FontWeight.bold,
+                    color: isDark
+                        ? const Color(0xFFEEF2FF)
+                        : const Color(0xFF111827),
                   ),
-                  errorText: _joinTokenError,
-                  filled: true,
-                  fillColor: const Color(0xFFF9FAFB),
-                  border: OutlineInputBorder(
-                    borderRadius: BorderRadius.circular(12),
-                    borderSide: const BorderSide(color: Color(0xFFD1D5DB)),
-                  ),
-                  focusedBorder: OutlineInputBorder(
-                    borderRadius: BorderRadius.circular(12),
-                    borderSide: const BorderSide(
-                      color: Color(0xFF1E66D0),
-                      width: 2,
+                  decoration: InputDecoration(
+                    hintText: 'Masukkan Token',
+                    hintStyle: TextStyle(
+                      letterSpacing: 1,
+                      fontWeight: FontWeight.normal,
+                      color: isDark
+                          ? const Color(0xFF7A8599)
+                          : const Color(0xFF9CA3AF),
+                    ),
+                    errorText: _joinTokenError,
+                    filled: true,
+                    fillColor: isDark
+                        ? const Color(0xFF2A2A4A)
+                        : const Color(0xFFF9FAFB),
+                    border: OutlineInputBorder(
+                      borderRadius: BorderRadius.circular(12),
+                      borderSide: BorderSide(
+                          color: isDark
+                              ? const Color(0xFF3A3A5C)
+                              : const Color(0xFFD1D5DB)),
+                    ),
+                    focusedBorder: const OutlineInputBorder(
+                      borderRadius:
+                          BorderRadius.all(Radius.circular(12)),
+                      borderSide: BorderSide(
+                        color: Color(0xFF1E66D0),
+                        width: 2,
+                      ),
                     ),
                   ),
-                ),
-              ),
+                );
+              }),
               const SizedBox(height: 20),
               SizedBox(
                 width: double.infinity,
                 child: ElevatedButton(
                   onPressed: () async {
+                    // Parity web: join token boleh anonim — teruskan token
+                    // apa adanya (bisa null, identitas via respondent-key).
                     final token = await ApiService.getToken();
-                    if (token != null) {
-                      await _joinForm(token, _joinTokenController.text.trim());
-                    }
+                    await _joinForm(token, _joinTokenController.text.trim());
                   },
                   style: ElevatedButton.styleFrom(
                     backgroundColor: const Color(0xFF1E66D0),
@@ -960,64 +1233,326 @@ class _FillFormPageState extends State<FillFormPage> {
   }
 
   // ============================================================
+  // FULLSCREEN INTRO + CHEATED BANNER (parity web require_fullscreen)
+  // ============================================================
+  /// Overlay wajib fullscreen: pengguna harus tekan "Mulai" (masuk imersif)
+  /// sebelum bisa mengisi. Keluar aplikasi setelah mulai → ditandai curang.
+  Widget _buildFullscreenIntro() {
+    final isDark = Theme.of(context).brightness == Brightness.dark;
+    return Center(
+      child: SingleChildScrollView(
+        padding: const EdgeInsets.all(32),
+        child: Container(
+          padding: const EdgeInsets.all(24),
+          decoration: BoxDecoration(
+            color: Theme.of(context).colorScheme.surface,
+            borderRadius: BorderRadius.circular(16),
+            border: isDark
+                ? Border.all(color: const Color(0xFF2D2D4A))
+                : null,
+            boxShadow: [
+              BoxShadow(
+                color: Colors.black.withValues(alpha: 0.08),
+                blurRadius: 20,
+                offset: const Offset(0, 4),
+              ),
+            ],
+          ),
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              Container(
+                padding: const EdgeInsets.all(16),
+                decoration: BoxDecoration(
+                  color: isDark
+                      ? const Color(0xFF1E3A5F)
+                      : const Color(0xFFEFF6FF),
+                  borderRadius: BorderRadius.circular(50),
+                ),
+                child: Icon(
+                  Icons.fullscreen,
+                  size: 40,
+                  color: isDark
+                      ? const Color(0xFF60A5FA)
+                      : const Color(0xFF1E66D0),
+                ),
+              ),
+              const SizedBox(height: 20),
+              Text(
+                'Mode Layar Penuh',
+                style: TextStyle(
+                  fontSize: 20,
+                  fontWeight: FontWeight.bold,
+                  color: Theme.of(context).colorScheme.onSurface,
+                ),
+              ),
+              const SizedBox(height: 8),
+              Text(
+                'Form "${RichTextView.stripHtml(_formData?.title ?? '')}" mewajibkan mode layar penuh. '
+                'Selama mengisi, JANGAN keluar aplikasi / pindah aplikasi — '
+                'submission Anda akan ditandai sebagai curang oleh sistem.',
+                textAlign: TextAlign.center,
+                style: TextStyle(
+                  fontSize: 14,
+                  height: 1.5,
+                  color: Theme.of(context).colorScheme.onSurfaceVariant,
+                ),
+              ),
+              const SizedBox(height: 20),
+              SizedBox(
+                width: double.infinity,
+                child: ElevatedButton.icon(
+                  onPressed: _enterFullscreen,
+                  icon: const Icon(Icons.play_arrow),
+                  label: const Text(
+                    'Mulai',
+                    style: TextStyle(fontSize: 16, fontWeight: FontWeight.w600),
+                  ),
+                  style: ElevatedButton.styleFrom(
+                    backgroundColor: const Color(0xFF1E66D0),
+                    foregroundColor: Colors.white,
+                    padding: const EdgeInsets.symmetric(vertical: 14),
+                    shape: RoundedRectangleBorder(
+                      borderRadius: BorderRadius.circular(12),
+                    ),
+                  ),
+                ),
+              ),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
+
+  /// Banner peringatan curang (parity web .cheated-banner).
+  Widget _buildCheatedBanner() {
+    final isDark = Theme.of(context).brightness == Brightness.dark;
+    return Container(
+      width: double.infinity,
+      margin: const EdgeInsets.only(bottom: 16),
+      padding: const EdgeInsets.all(14),
+      decoration: BoxDecoration(
+        color: isDark ? const Color(0x2EEF4444) : const Color(0xFFFEE2E2),
+        borderRadius: BorderRadius.circular(12),
+        border: Border.all(
+          color: isDark
+              ? const Color(0xFFFCA5A5).withValues(alpha: 0.3)
+              : const Color(0xFFFCA5A5),
+        ),
+      ),
+      child: Row(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Icon(
+            Icons.warning_amber_rounded,
+            color: isDark
+                ? const Color(0xFFFCA5A5)
+                : const Color(0xFFB91C1C),
+            size: 22,
+          ),
+          const SizedBox(width: 10),
+          Expanded(
+            child: Column(
+              crossAxisAlignment: CrossAxisAlignment.start,
+              children: [
+                Text(
+                  'Ditandai curang',
+                  style: TextStyle(
+                    fontWeight: FontWeight.bold,
+                    color: isDark
+                        ? const Color(0xFFFCA5A5)
+                        : const Color(0xFF991B1B),
+                    fontSize: 14,
+                  ),
+                ),
+                const SizedBox(height: 4),
+                Text(
+                  'Submission Anda ditandai curang karena keluar aplikasi / keluar dari mode layar penuh. Anda tetap bisa melanjutkan.',
+                  style: TextStyle(
+                    color: isDark
+                        ? const Color(0xFFFCA5A5)
+                        : const Color(0xFF991B1B),
+                    fontSize: 12,
+                    height: 1.4,
+                  ),
+                ),
+              ],
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+
+  Future<void> _openSubmissionResult() async {
+    if (_submissionId == null) return;
+    setState(() => _loadingResult = true);
+    try {
+      final res = await ApiService.getSubmissionResult(_submissionId!);
+      if (!mounted) return;
+      if (res['success'] != true || res['data'] is! Map) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(
+            content: Text('Gagal memuat hasil: ${res['message'] ?? 'Respons tidak valid'}'),
+            backgroundColor: const Color(0xFFDC2626),
+          ),
+        );
+        return;
+      }
+      final result = ActivityResultModel.fromJson(
+        Map<String, dynamic>.from(res['data'] as Map),
+      );
+      if (!mounted) return;
+      Navigator.push(
+        context,
+        MaterialPageRoute(
+          builder: (_) => SubmissionResultPage(result: result),
+        ),
+      );
+    } catch (e) {
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(
+            content: Text('Terjadi kesalahan saat memuat hasil: $e'),
+            backgroundColor: const Color(0xFFDC2626),
+          ),
+        );
+      }
+    } finally {
+      if (mounted) setState(() => _loadingResult = false);
+    }
+  }
+
+  // ============================================================
   // SUBMITTED STATE
   // ============================================================
   Widget _buildSubmittedState() {
+    final isDark = Theme.of(context).brightness == Brightness.dark;
+    final formTitle = _formData?.title ?? 'Formulir';
+    final canSeeResult = (_formData?.allowSeeResult == true) && _submissionId != null;
+
     return Center(
-      child: Padding(
-        padding: const EdgeInsets.all(32),
-        child: Column(
-          mainAxisAlignment: MainAxisAlignment.center,
-          children: [
-            Container(
-              padding: const EdgeInsets.all(20),
-              decoration: BoxDecoration(
-                color: const Color(0xFFD1FAE5),
-                borderRadius: BorderRadius.circular(50),
-              ),
-              child: const Icon(
-                Icons.check_circle_outline,
-                size: 64,
-                color: Color(0xFF059669),
-              ),
+      child: SingleChildScrollView(
+        padding: const EdgeInsets.symmetric(horizontal: 24, vertical: 32),
+        child: Container(
+          constraints: const BoxConstraints(maxWidth: 480),
+          padding: const EdgeInsets.all(28),
+          decoration: BoxDecoration(
+            color: isDark ? const Color(0xFF23233F) : Colors.white,
+            borderRadius: BorderRadius.circular(24),
+            border: Border.all(
+              color: isDark ? const Color(0xFF2D2D4A) : const Color(0xFFE2E8F0),
             ),
-            const SizedBox(height: 24),
-            const Text(
-              'Jawaban Terkirim!',
-              style: TextStyle(
-                fontSize: 24,
-                fontWeight: FontWeight.bold,
-                color: Color(0xFF1F2937),
+            boxShadow: [
+              BoxShadow(
+                color: Colors.black.withValues(alpha: isDark ? 0.4 : 0.06),
+                blurRadius: 20,
+                offset: const Offset(0, 8),
               ),
-            ),
-            const SizedBox(height: 12),
-            const Text(
-              'Terima kasih telah mengisi form ini.\nJawaban kamu sudah berhasil disimpan.',
-              textAlign: TextAlign.center,
-              style: TextStyle(
-                fontSize: 15,
-                color: Color(0xFF6B7280),
-                height: 1.5,
-              ),
-            ),
-            const SizedBox(height: 32),
-            ElevatedButton.icon(
-              onPressed: () => Navigator.pop(context),
-              icon: const Icon(Icons.arrow_back),
-              label: const Text('Kembali'),
-              style: ElevatedButton.styleFrom(
-                backgroundColor: const Color(0xFF1E66D0),
-                foregroundColor: Colors.white,
-                padding: const EdgeInsets.symmetric(
-                  horizontal: 32,
-                  vertical: 14,
+            ],
+          ),
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              // Checkmark Circle Icon
+              Container(
+                width: 76,
+                height: 76,
+                decoration: BoxDecoration(
+                  color: isDark
+                      ? const Color(0xFF064E3B).withValues(alpha: 0.5)
+                      : const Color(0xFFD1FAE5),
+                  shape: BoxShape.circle,
+                  border: Border.all(
+                    color: const Color(0xFF059669).withValues(alpha: 0.3),
+                    width: 2,
+                  ),
                 ),
-                shape: RoundedRectangleBorder(
-                  borderRadius: BorderRadius.circular(12),
+                child: const Icon(
+                  Icons.check_rounded,
+                  size: 44,
+                  color: Color(0xFF059669),
                 ),
               ),
-            ),
-          ],
+              const SizedBox(height: 20),
+              Text(
+                'Jawaban Berhasil Terkirim!',
+                textAlign: TextAlign.center,
+                style: TextStyle(
+                  fontSize: 22,
+                  fontWeight: FontWeight.w800,
+                  color: Theme.of(context).colorScheme.onSurface,
+                ),
+              ),
+              const SizedBox(height: 10),
+              Text(
+                'Terima kasih telah mengisi $formTitle. Jawaban Anda telah tersimpan dengan aman di server.',
+                textAlign: TextAlign.center,
+                style: TextStyle(
+                  fontSize: 14,
+                  color: Theme.of(context).colorScheme.onSurfaceVariant,
+                  height: 1.5,
+                ),
+              ),
+              // Parity web: submission curang tetap bisa submit, tampilkan banner.
+              if (_isCheated) ...[
+                const SizedBox(height: 16),
+                _buildCheatedBanner(),
+              ],
+              const SizedBox(height: 28),
+              // Action Buttons
+              if (canSeeResult) ...[
+                SizedBox(
+                  width: double.infinity,
+                  child: FilledButton.icon(
+                    onPressed: _loadingResult ? null : _openSubmissionResult,
+                    icon: _loadingResult
+                        ? const SizedBox(
+                            width: 18,
+                            height: 18,
+                            child: CircularProgressIndicator(
+                              strokeWidth: 2,
+                              color: Colors.white,
+                            ),
+                          )
+                        : const Icon(Icons.assignment_turned_in_rounded, size: 20),
+                    label: Text(
+                      _loadingResult ? 'Memuat Hasil...' : 'Lihat Hasil & Rincian Jawaban',
+                      style: const TextStyle(fontWeight: FontWeight.bold),
+                    ),
+                    style: FilledButton.styleFrom(
+                      backgroundColor: const Color(0xFF059669),
+                      foregroundColor: Colors.white,
+                      padding: const EdgeInsets.symmetric(vertical: 14),
+                      shape: RoundedRectangleBorder(
+                        borderRadius: BorderRadius.circular(12),
+                      ),
+                    ),
+                  ),
+                ),
+                const SizedBox(height: 10),
+              ],
+              SizedBox(
+                width: double.infinity,
+                child: OutlinedButton.icon(
+                  onPressed: () => Navigator.pop(context),
+                  icon: const Icon(Icons.arrow_back, size: 18),
+                  label: const Text('Kembali ke Halaman Utama'),
+                  style: OutlinedButton.styleFrom(
+                    foregroundColor: isDark ? Colors.white : const Color(0xFF1E66D0),
+                    side: BorderSide(
+                      color: isDark ? const Color(0xFF3B82F6) : const Color(0xFF1E66D0),
+                    ),
+                    padding: const EdgeInsets.symmetric(vertical: 14),
+                    shape: RoundedRectangleBorder(
+                      borderRadius: BorderRadius.circular(12),
+                    ),
+                  ),
+                ),
+              ),
+            ],
+          ),
         ),
       ),
     );
@@ -1041,9 +1576,12 @@ class _FillFormPageState extends State<FillFormPage> {
       children: [
         if (bookmarkedMode) _buildBookmarkIndicator(),
         if (!bookmarkedMode) _buildProgressBar(),
-        // Banner mode pratinjau pemilik (hanya halaman pertama)
-        if (_isOwnerPreview && _currentPage == 0 && !bookmarkedMode)
-          _buildOwnerPreviewBanner(),
+        // Parity web success-cheated-banner: tampil di atas daftar soal.
+        if (_isCheated && !bookmarkedMode)
+          Padding(
+            padding: const EdgeInsets.fromLTRB(16, 12, 16, 0),
+            child: _buildCheatedBanner(),
+          ),
 
         // Questions list
         Expanded(
@@ -1085,7 +1623,7 @@ class _FillFormPageState extends State<FillFormPage> {
   // setState "Tutup" filter didelegasikan ke _clearBookmarkFilter di atas
   // (urutan + isi statement identik). Tanpa perubahan logika/call-site.
 
-  // NOTE (Tahap 3a): _buildOwnerPreviewBanner, _buildFormHeader,
+  // NOTE (Tahap 3a): _buildFormHeader,
   // _buildQuestionCard (+ header section QUESTION CARD) pindah ke
   // fill_form/display_part.dart (tanpa perubahan logika/call-site).
 

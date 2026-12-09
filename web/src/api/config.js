@@ -4,7 +4,7 @@ export const API_BASE_URL = _rawBase.replace(/\/+$/, '');
 import { clearAuth, getRefreshToken, getRememberPreference, setAuth } from '../utils/authStorage.js';
 
 if (!import.meta.env.VITE_API_BASE_URL && import.meta.env.PROD) {
-  console.warn('[config] VITE_API_BASE_URL belum diset — fallback ke localhost. Set di Vercel Env.');
+  console.warn('[config] VITE_API_BASE_URL belum diset — fallback ke localhost. Set di URL_API Env.');
 }
 
 // Ambil atau buat anonymous identity untuk isi form tanpa login (Google-Forms style)
@@ -80,9 +80,9 @@ export async function apiFetch(url, options = {}, timeoutMs = 30000) {
     return fetchWithTimeout(url, { ...requestOptions, headers: retryHeaders }, timeoutMs);
   } catch (e) {
     if (e && (e.name === 'AbortError' || e.name === 'TimeoutError')) {
-      throw new Error('Permintaan timeout — periksa koneksi / ngrok / VITE_API_BASE_URL, lalu coba lagi.', { cause: e });
+      throw new Error('Permintaan timeout — periksa koneksi internet Anda lalu coba lagi.', { cause: e });
     }
-    throw new Error('Gagal terhubung ke server — periksa ngrok & VITE_API_BASE_URL.', { cause: e });
+    throw new Error('Gagal terhubung ke server — periksa koneksi internet Anda lalu coba lagi.', { cause: e });
   }
 }
 

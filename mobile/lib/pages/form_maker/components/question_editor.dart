@@ -1,10 +1,7 @@
-import 'dart:io';
 import 'package:flutter/material.dart';
-import 'package:flutter/foundation.dart';
 import '../../../models/question_model.dart';
 import '../../../widgets/ngrok_image.dart';
 import '../../../widgets/rich_text_field.dart';
-import '../../../widgets/rich_text_view.dart';
 
 class QuestionEditor extends StatefulWidget {
   final QuestionData question;
@@ -57,9 +54,9 @@ class _QuestionEditorState extends State<QuestionEditor> {
   @override
   Widget build(BuildContext context) {
     final isDark = Theme.of(context).brightness == Brightness.dark;
-    final typeBg = isDark ? const Color(0xFF0F172A) : const Color(0xFFF8F9FB);
-    final typeBorder = isDark ? const Color(0xFF334155) : Colors.black12;
-    final textColor = isDark ? const Color(0xFFF8FAFC) : Colors.black87;
+    final typeBg = isDark ? const Color(0xFF2A2A4A) : const Color(0xFFF8F9FB);
+    final typeBorder = isDark ? const Color(0xFF2D2D4A) : Colors.black12;
+    final textColor = isDark ? const Color(0xFFEEF2FF) : Colors.black87;
     final iconColor = isDark ? const Color(0xFF94A3B8) : Colors.black54;
 
     return Column(
@@ -86,6 +83,7 @@ class _QuestionEditorState extends State<QuestionEditor> {
                   RichTextField(
                     key: ValueKey('q_label_${widget.question.id}'),
                     initialHtml: widget.question.label,
+                    variant: RichTextVariant.compact,
                     onChanged: (html) {
                       widget.question.label = html;
                       widget.onChanged();
@@ -167,10 +165,10 @@ class _QuestionEditorState extends State<QuestionEditor> {
     return Container(
       padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
       decoration: BoxDecoration(
-        color: isDark ? const Color(0xFF0F172A) : const Color(0xFFF5F6FA),
+        color: isDark ? const Color(0xFF2A2A4A) : const Color(0xFFF5F6FA),
         borderRadius: BorderRadius.circular(8),
         border: Border.all(
-          color: isDark ? const Color(0xFF334155) : const Color(0xFFE2E6F0),
+          color: isDark ? const Color(0xFF2D2D4A) : const Color(0xFFE2E6F0),
         ),
       ),
       child: Row(
@@ -183,7 +181,7 @@ class _QuestionEditorState extends State<QuestionEditor> {
               style: TextStyle(
                 fontSize: 14,
                 color: isDark
-                    ? const Color(0xFFF8FAFC)
+                    ? const Color(0xFFEEF2FF)
                     : const Color(0xFF374151),
               ),
             ),
@@ -192,10 +190,10 @@ class _QuestionEditorState extends State<QuestionEditor> {
             width: 56,
             height: 34,
             decoration: BoxDecoration(
-              color: isDark ? const Color(0xFF1E293B) : Colors.white,
+              color: isDark ? const Color(0xFF23233F) : Colors.white,
               border: Border.all(
                 color: isDark
-                    ? const Color(0xFF334155)
+                    ? const Color(0xFF2D2D4A)
                     : const Color(0xFFD1D5DB),
               ),
               borderRadius: BorderRadius.circular(6),
@@ -248,9 +246,14 @@ class _QuestionEditorState extends State<QuestionEditor> {
             for (final url in urls)
               Padding(
                 padding: const EdgeInsets.only(bottom: 8),
-                child: (kIsWeb || url.startsWith('http'))
-                    ? NgrokImage(url, fit: BoxFit.cover)
-                    : Image.file(File(url), fit: BoxFit.cover),
+                child: ClipRRect(
+                  borderRadius: BorderRadius.circular(8),
+                  child: NgrokImage(
+                    url,
+                    fit: BoxFit.cover,
+                    enablePreview: true,
+                  ),
+                ),
               ),
           ],
         ),
@@ -287,19 +290,13 @@ class _QuestionEditorState extends State<QuestionEditor> {
               children: [
                 ClipRRect(
                   borderRadius: BorderRadius.circular(8),
-                  child: (kIsWeb || urls[i].startsWith('http'))
-                      ? NgrokImage(
-                          urls[i],
-                          height: 160,
-                          width: double.infinity,
-                          fit: BoxFit.cover,
-                        )
-                      : Image.file(
-                          File(urls[i]),
-                          height: 160,
-                          width: double.infinity,
-                          fit: BoxFit.cover,
-                        ),
+                  child: NgrokImage(
+                    urls[i],
+                    height: 160,
+                    width: double.infinity,
+                    fit: BoxFit.cover,
+                    enablePreview: true,
+                  ),
                 ),
                 IconButton(
                   tooltip: 'Hapus gambar',
@@ -493,33 +490,17 @@ class _QuestionEditorState extends State<QuestionEditor> {
                             ),
                           ),
                         )
-                      : TextFormField(
+                      : RichTextField(
                           key: ValueKey('opt_${opt.id}'),
-                          initialValue: RichTextView.stripHtml(opt.label),
-                          onChanged: (value) {
-                            opt.label = value;
-                            widget.onChanged();
-                          },
-                          style: TextStyle(
-                            fontSize: 14,
-                            color: isDark ? Colors.white : Colors.black87,
-                          ),
+                          initialHtml: opt.label,
+                          variant: RichTextVariant.option,
+                          hintText: 'Opsi ${i + 1}',
                           minLines: 1,
                           maxLines: 2,
-                          decoration: InputDecoration(
-                            hintText: 'Opsi ${i + 1}',
-                            hintStyle: TextStyle(
-                              fontSize: 14,
-                              color: isDark
-                                  ? const Color(0xFF94A3B8)
-                                  : Colors.black38,
-                            ),
-                            border: InputBorder.none,
-                            isDense: true,
-                            contentPadding: const EdgeInsets.symmetric(
-                              vertical: 8,
-                            ),
-                          ),
+                          onChanged: (html) {
+                            opt.label = html;
+                            widget.onChanged();
+                          },
                         ),
                 ),
                 if (q.options.length > 1)
@@ -566,7 +547,7 @@ class _QuestionEditorState extends State<QuestionEditor> {
                                     : Icons.radio_button_unchecked,
                                 size: 22,
                                 color: opt.isCorrect
-                                    ? const Color(0xFF4F46E5)
+                                    ? const Color(0xFF2563EB)
                                     : (isDark
                                           ? const Color(0xFF64748B)
                                           : Colors.black26),
@@ -576,7 +557,7 @@ class _QuestionEditorState extends State<QuestionEditor> {
                                   'Kunci',
                                   style: TextStyle(
                                     fontSize: 9,
-                                    color: Color(0xFF4F46E5),
+                                    color: Color(0xFF2563EB),
                                     fontWeight: FontWeight.bold,
                                   ),
                                 ),
@@ -637,7 +618,7 @@ class _QuestionEditorState extends State<QuestionEditor> {
                 child: const Text(
                   'tambahkan "Lainnya"',
                   style: TextStyle(
-                    color: Color(0xFF4F46E5),
+                    color: Color(0xFF2563EB),
                     fontSize: 14,
                     fontWeight: FontWeight.w500,
                   ),

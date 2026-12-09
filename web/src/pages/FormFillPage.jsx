@@ -1,8 +1,8 @@
-import { useState, useEffect, useRef, useCallback } from 'react';
+import { useState, useEffect, useRef, useCallback, useMemo, memo } from 'react';
 import { useParams, useNavigate } from 'react-router-dom';
 import { getPublicFormBySlug, joinForm, saveAnswer, submitFinal, getSubmissionResult, flagCheated } from '../api/submissions';
 import { uploadFile } from '../api/uploads';
-import { getMe } from '../api/auth';
+import { getMe, logout } from '../api/auth';
 import ThemeToggle from '../components/ThemeToggle';
 import NgrokImage from '../components/NgrokImage';
 import NgrokAudio from '../components/NgrokAudio';
@@ -10,17 +10,45 @@ import { apiFetch } from '../api/config';
 import logoForm4x from '../assets/logo_form4x.png';
 import 'react-quill-new/dist/quill.snow.css';
 import 'katex/dist/katex.min.css';
+import 'highlight.js/styles/atom-one-dark.min.css';
 import '../styles/form-fill.css';
 import '../styles/video-embed.css';
 import { prepareMathHtml } from '../utils/mathRender';
 import { safeHtml } from '../utils/safeHtml';
+import { normalizeFileUrl } from '../utils/normalizeFileUrl';
+import { prepareCodeHtml, ensureVisibleCodeHtml } from '../utils/codeRender';
+import { enhanceCodeBlocks } from '../utils/codeCopy';
 import { getValidToken } from '../utils/authStorage';
-import { parseServerTime } from '../utils/date';
+import { parseServerTime, formatDateFriendly } from '../utils/date';
 import { enhanceVideoContainers } from '../utils/videoEmbed';
+import { themeStyle } from '../utils/formTheme';
 
 const ZOOM_MIN = 50;
 const ZOOM_MAX = 200;
 const ZOOM_STEP = 10;
+
+function isImgFileUrl(url) {
+  if (!url || typeof url !== 'string') return false;
+  const clean = url.trim().toLowerCase().split('?')[0];
+  return clean.endsWith('.png') || clean.endsWith('.jpg') || clean.endsWith('.jpeg') || clean.endsWith('.webp') || clean.endsWith('.gif') || clean.endsWith('.svg');
+}
+
+function isHttpOrStatic(url) {
+  if (!url || typeof url !== 'string') return false;
+  const clean = url.trim().toLowerCase();
+  return clean.startsWith('http://') || clean.startsWith('https://') || clean.startsWith('/static/');
+}
+
+function getFileName(url) {
+  if (!url || typeof url !== 'string') return 'Berkas';
+  try {
+    const parts = url.split('?')[0].split('/');
+    const name = parts[parts.length - 1];
+    return decodeURIComponent(name) || 'Berkas Lampiran';
+  } catch {
+    return 'Berkas Lampiran';
+  }
+}
 
 // section helpers — split flat questions by page_break
 function splitSections(questions) {
@@ -140,7 +168,13 @@ function normalizeColors(html) {
 // Sekarang juga enrich raw LaTeX (\frac dll) yang lolos dari sanitizer lama
 // agar tetap tampil sebagai rumus di fillpage & riwayat.
 // Sanitasi DOMPurify di akhir agar XSS tersimpan tidak bisa eksekusi di browser.
-const richHtml = (html) => ({ __html: safeHtml(prepareMathHtml(normalizeColors(html ?? ''))) });
+// prepareCodeHtml (lenient): ubah fence ```...``` + backtick jadi <pre><code>/<code>
+// rapi dan pastikan isi <pre> ter-escape, tanpa menyentuh rich-text Quill lain.
+const richHtml = (html) => {
+  const raw = normalizeColors(html ?? '');
+  const withCode = prepareCodeHtml(raw);
+  return { __html: ensureVisibleCodeHtml(raw, safeHtml(prepareMathHtml(withCode))) };
+};
 
 // Hook untuk render video embed inline (YouTube/Vimeo/Drive/MP4) tanpa keluar form
 // Fix: React dangerouslySetInnerHTML bikin object baru tiap render -> innerHTML di-reset tiap state change (pilih opsi / zoom)
@@ -150,7 +184,10 @@ function useVideoEmbedFix(containerRef, html) {
   useEffect(() => {
     const el = containerRef.current
     if (!el || !html) return
-    const doEnhance = () => { try { enhanceVideoContainers(el) } catch (e) { console.error('[VideoFix] gagal', e) } }
+    const doEnhance = () => {
+      try { enhanceVideoContainers(el) } catch (e) { console.error('[VideoFix] gagal', e) }
+      try { enhanceCodeBlocks(el) } catch {}
+    }
     doEnhance()
     const t = setTimeout(doEnhance, 0)
     const t2 = setTimeout(doEnhance, 60)
@@ -159,61 +196,105 @@ function useVideoEmbedFix(containerRef, html) {
     mo.observe(el, { childList: true, subtree: true })
     return () => { clearTimeout(t); clearTimeout(t2); cancelAnimationFrame(raf); mo.disconnect() }
   }, [html])
-
-  // kedua: jalan setiap render induk (mis. pilih opsi, ubah zoom) walau html string sama
-  // React bikin {__html} object baru tiap render jadi innerHTML ke-reset jadi placeholder -> perlu re-enhance
-  useEffect(() => {
-    const el = containerRef.current
-    if (!el || !html) return
-    const id = setTimeout(() => { try { enhanceVideoContainers(el) } catch {} }, 0)
-    return () => clearTimeout(id)
-  })
 }
 
-// Hook untuk fix audio ngrok di dalam container dangerouslySetInnerHTML
 // Hook untuk fix media (audio & image) ngrok di dalam container dangerouslySetInnerHTML
+// Cache global in-memory agar gambar/audio yang sudah di-fetch tidak pernah di-fetch ulang (bebas flicker/reset)
+const _ngrokMediaBlobCache = new Map();
+
+function fixNgrokMediaInContainer(el) {
+  if (!el || !el.querySelectorAll) return;
+  const mediaElements = el.querySelectorAll('audio, img');
+  mediaElements.forEach((item) => {
+    let src = item.getAttribute('src') || item.getAttribute('data-original-src') || '';
+    if (!src) return;
+    if (src.startsWith('blob:') && item.getAttribute('data-original-src')) {
+      src = item.getAttribute('data-original-src');
+    }
+    if (src.startsWith('data:') || (src.startsWith('blob:') && !item.getAttribute('data-original-src'))) {
+      return;
+    }
+
+    const normalized = normalizeFileUrl(src);
+    if (normalized !== src && !item.getAttribute('data-ngrok-fixed')) {
+      item.src = normalized;
+      item.dataset.originalSrc = src;
+      if (item.tagName === 'AUDIO') item.load();
+      return;
+    }
+
+    const isNgrok = normalized.includes('ngrok-free.dev') || normalized.includes('ngrok-free.app');
+    if (!isNgrok) {
+      if (item.getAttribute('data-original-src') && !item.getAttribute('src')) {
+        item.src = normalized;
+      }
+      return;
+    }
+
+    // Cek apakah sudah ada blob di cache
+    if (_ngrokMediaBlobCache.has(src)) {
+      const cached = _ngrokMediaBlobCache.get(src);
+      if (typeof cached === 'string') {
+        if (item.src !== cached) {
+          item.src = cached;
+          if (item.tagName === 'AUDIO') item.load();
+        }
+        item.style.opacity = '1';
+        item.dataset.blobUrl = cached;
+        item.dataset.ngrokFixed = '1';
+        return;
+      }
+    }
+
+    if (item.dataset.ngrokLoading) return;
+    item.dataset.ngrokLoading = '1';
+    item.dataset.originalSrc = src;
+    item.style.opacity = '0.6';
+
+    apiFetch(src)
+      .then((res) => {
+        if (!res.ok) throw new Error(`HTTP ${res.status}`);
+        return res.blob();
+      })
+      .then((blob) => {
+        if (blob.type && (blob.type.startsWith('text/html') || blob.type.startsWith('text/plain'))) {
+          throw new Error('Ngrok warning HTML/text');
+        }
+        const blobUrl = URL.createObjectURL(blob);
+        _ngrokMediaBlobCache.set(src, blobUrl);
+        item.src = blobUrl;
+        if (item.tagName === 'AUDIO') item.load();
+        item.style.opacity = '1';
+        item.dataset.blobUrl = blobUrl;
+        item.dataset.ngrokFixed = '1';
+        delete item.dataset.ngrokLoading;
+      })
+      .catch((err) => {
+        console.error('[NgrokMediaFix] gagal load:', src, err);
+        item.style.opacity = '1';
+        delete item.dataset.ngrokLoading;
+      });
+  });
+}
+
 function useNgrokMediaFix(containerRef, html) {
+  // 1) saat html berubah + MutationObserver untuk mengantisipasi reset DOM dangerouslySetInnerHTML saat re-render
   useEffect(() => {
     const el = containerRef.current;
     if (!el || !html) return;
-    const mediaElements = el.querySelectorAll('audio[src*="ngrok-free"], img[src*="ngrok-free"]');
-    if (mediaElements.length === 0) return;
-    const controllers = [];
-    mediaElements.forEach((item) => {
-      const src = item.getAttribute('src');
-      if (!src || src.startsWith('data:') || src.startsWith('blob:') || item.dataset.ngrokFixed) return;
-      item.dataset.ngrokFixed = '1';
-      item.dataset.originalSrc = src;
-      const controller = new AbortController();
-      controllers.push(controller);
-      item.style.opacity = '0.6';
-      apiFetch(src, { signal: controller.signal })
-        .then((res) => {
-          if (!res.ok) throw new Error(`HTTP ${res.status}`);
-          return res.blob();
-        })
-        .then((blob) => {
-          if (blob.type && blob.type.startsWith('text/html')) throw new Error('Ngrok HTML');
-          const blobUrl = URL.createObjectURL(blob);
-          item.src = blobUrl;
-          if (item.tagName === 'AUDIO') item.load();
-          item.style.opacity = '1';
-          item.dataset.blobUrl = blobUrl;
-        })
-        .catch((err) => {
-          if (err.name === 'AbortError') return;
-          console.error('[NgrokMediaFix] gagal:', src, err);
-          item.style.opacity = '1';
-        });
-    });
+    const runFix = () => {
+      try { fixNgrokMediaInContainer(el); } catch {}
+      try { enhanceCodeBlocks(el); } catch {}
+    };
+    runFix();
+    const t = setTimeout(runFix, 10);
+    const t2 = setTimeout(runFix, 60);
+    const mo = new MutationObserver(runFix);
+    mo.observe(el, { childList: true, subtree: true });
     return () => {
-      controllers.forEach((c) => c.abort());
-      if (el) {
-        el.querySelectorAll('[data-blob-url]').forEach((a) => {
-          const u = a.dataset.blobUrl;
-          if (u) URL.revokeObjectURL(u);
-        });
-      }
+      clearTimeout(t);
+      clearTimeout(t2);
+      mo.disconnect();
     };
   }, [html]);
 }
@@ -241,6 +322,8 @@ export default function FormFillPage() {
 
   // Form & Submission states
   const [form, setForm] = useState(null);
+  // Vars tema per-form (kosong = default biru)
+  const ffThemeVars = themeStyle(form?.theme);
   const [submissionId, setSubmissionId] = useState(null);
   const [answers, setAnswers] = useState({}); // { [question_id]: { answer_text, answer_options, file_url } }
   const [bookmarked, setBookmarked] = useState(() => {
@@ -340,6 +423,9 @@ export default function FormFillPage() {
   const [showJoinModal, setShowJoinModal] = useState(false);
   const [joinTokenInput, setJoinTokenInput] = useState('');
   const [joinError, setJoinError] = useState('');
+  // Gerbang identitas: konfirmasi akun sebelum join (muncul tiap buka link)
+  const [showIdentityGate, setShowIdentityGate] = useState(false);
+  const [joining, setJoining] = useState(false);
 
   // Submit states
   const [showSubmitModal, setShowSubmitModal] = useState(false);
@@ -386,14 +472,22 @@ export default function FormFillPage() {
   const [result, setResult] = useState(null);
   const [showResult, setShowResult] = useState(false);
   const [resultLoading, setResultLoading] = useState(false);
+  const [resultFilter, setResultFilter] = useState('all');
 
   // Helper untuk ambil token fresh (biar tidak stale closure)
   const getToken = () => getValidToken();
 
-  // 1. Initial Load — publik ala Google Forms: boleh anonim via X-Respondent-Key.
-  //    Jangan paksa login di sini; andalkan joinForm + getAuthHeaders(token) yang
-  //    sudah support token null. Guard login hanya untuk aksi owner di Dashboard.
+  // 1. Initial Load — wajib login terlebih dahulu sebelum bisa mengisi / bergabung ke form.
   useEffect(() => {
+    const curToken = getToken();
+    if (!curToken) {
+      const raw = window.location.pathname + window.location.search;
+      const safe = raw.startsWith('/') && !raw.startsWith('//') ? raw : `/f/${slug}`;
+      const redirectUrl = encodeURIComponent(safe);
+      navigate(`/auth?redirect=${redirectUrl}`, { replace: true });
+      return;
+    }
+
     const loadForm = async () => {
       try {
         setLoading(true);
@@ -421,51 +515,17 @@ export default function FormFillPage() {
           return;
         }
 
-        // Try auto joining form (if no join token required or user already joined)
-        try {
-          if (joiningRef.current) return;
-          joiningRef.current = true;
-          const sub = await joinForm(getToken(), slug);
-          setSubmissionId(sub.id);
-          // apply shuffled order per-section if any
-          if (sub.shuffled_order || sub.shuffled_options) {
-            try {
-              const reordered = applyShuffledOrder(formData.questions || [], sub.shuffled_order, sub.shuffled_options);
-              setForm((prev) => prev ? { ...prev, questions: reordered } : prev);
-            } catch {}
-          }
-          if (sub.submitted_at) {
-            setIsSubmitted(true);
-            if (sub.is_auto_submitted) setIsAutoSubmitted(true);
-          } else if (formData.require_fullscreen) {
-            setShowFullscreenIntro(true);
-          }
-          if (sub.is_cheated) {
-            setCheated(true);
-          }
-          // Load existing answers if any
-          if (sub.answers && Array.isArray(sub.answers)) {
-            const initialAnswers = {};
-            sub.answers.forEach((ans) => {
-              initialAnswers[ans.question_id] = {
-                answer_text: ans.answer_text || '',
-                answer_options: ans.answer_options || [],
-                file_url: ans.file_url || null,
-              };
-            });
-            setAnswers(initialAnswers);
-          }
-        } catch (err) {
-          // If error mentions token required, show join token modal
-          if (formData.join_token || (err.message && err.message.toLowerCase().includes('token'))) {
-            setShowJoinModal(true);
-          } else {
-            setErrorMsg(err.message || 'Gagal memulai form');
-          }
-        } finally {
-          joiningRef.current = false;
-        }
+        // Berhenti di gerbang identitas — join dilaksanakan setelah user konfirmasi akun.
+        // Mencegah submission tercipta di akun yang salah.
+        setShowIdentityGate(true);
       } catch (err) {
+        if (err.message && /login|auth|unauthorized|kadaluarsa|tidak valid/i.test(err.message)) {
+          const raw = window.location.pathname + window.location.search;
+          const safe = raw.startsWith('/') && !raw.startsWith('//') ? raw : `/f/${slug}`;
+          const redirectUrl = encodeURIComponent(safe);
+          navigate(`/auth?redirect=${redirectUrl}`, { replace: true });
+          return;
+        }
         setErrorMsg(err.message || 'Form tidak ditemukan atau belum dipublikasikan');
       } finally {
         setLoading(false);
@@ -474,6 +534,75 @@ export default function FormFillPage() {
 
     loadForm();
   }, [slug, navigate]);
+
+  // Join setelah identitas dikonfirmasi (dipakai gerbang identitas).
+  const doJoin = async () => {
+    const formData = form;
+    if (!formData || joiningRef.current) return;
+    joiningRef.current = true;
+    setJoining(true);
+    try {
+      const sub = await joinForm(getToken(), slug);
+      setSubmissionId(sub.id);
+      // apply shuffled order per-section if any
+      if (sub.shuffled_order || sub.shuffled_options) {
+        try {
+          const reordered = applyShuffledOrder(formData.questions || [], sub.shuffled_order, sub.shuffled_options);
+          setForm((prev) => prev ? { ...prev, questions: reordered } : prev);
+        } catch {}
+      }
+      if (sub.submitted_at) {
+        setIsSubmitted(true);
+        if (sub.is_auto_submitted) setIsAutoSubmitted(true);
+      } else if (formData.require_fullscreen) {
+        setShowFullscreenIntro(true);
+      }
+      if (sub.is_cheated) {
+        setCheated(true);
+      }
+      // Load existing answers if any
+      if (sub.answers && Array.isArray(sub.answers)) {
+        const initialAnswers = {};
+        sub.answers.forEach((ans) => {
+          initialAnswers[ans.question_id] = {
+            answer_text: ans.answer_text || '',
+            answer_options: ans.answer_options || [],
+            file_url: ans.file_url || null,
+          };
+        });
+        setAnswers(initialAnswers);
+      }
+      setShowIdentityGate(false);
+    } catch (err) {
+      // If unauthenticated / session expired, redirect to auth with return url
+      if (err.message && /login|auth|unauthorized|kadaluarsa|tidak valid/i.test(err.message)) {
+        const raw = window.location.pathname + window.location.search;
+        const safe = raw.startsWith('/') && !raw.startsWith('//') ? raw : `/f/${slug}`;
+        const redirectUrl = encodeURIComponent(safe);
+        navigate(`/auth?redirect=${redirectUrl}`, { replace: true });
+        return;
+      }
+      // If error mentions token required, show join token modal
+      if (formData.join_token || (err.message && err.message.toLowerCase().includes('token'))) {
+        setShowIdentityGate(false);
+        setShowJoinModal(true);
+      } else {
+        setShowIdentityGate(false);
+        setErrorMsg(err.message || 'Gagal memulai form');
+      }
+    } finally {
+      joiningRef.current = false;
+      setJoining(false);
+    }
+  };
+
+  // Ganti akun: keluar total lalu kembali ke link form ini setelah login.
+  const handleSwitchAccount = () => {
+    logout();
+    setUserProfile(null);
+    setShowIdentityGate(false);
+    navigate(`/auth?redirect=${encodeURIComponent(`/f/${slug}`)}`, { replace: true });
+  };
 
   // Handle manual join with token
   const handleJoinWithToken = async (e) => {
@@ -555,7 +684,7 @@ export default function FormFillPage() {
       doneRef.current = true;
       setShowSubmitModal(false);
       setValidationErrors(new Set());
-      try { localStorage.removeItem(`bm:${slug}`); } catch { }
+      try { localStorage.removeItem(`bm:${slug}`); } catch { /* non-critical */ }
       setBookmarked(new Set());
       if (document.fullscreenElement) {
         document.exitFullscreen().catch(() => { });
@@ -656,7 +785,7 @@ export default function FormFillPage() {
       setIsSubmitted(true);
       setIsAutoSubmitted(true);
       setShowSubmitModal(false);
-      try { localStorage.removeItem(`bm:${slug}`); } catch { }
+      try { localStorage.removeItem(`bm:${slug}`); } catch { /* non-critical */ }
       setBookmarked(new Set());
       if (document.fullscreenElement) {
         document.exitFullscreen().catch(() => { });
@@ -725,9 +854,9 @@ export default function FormFillPage() {
         enhanceVideoContainers(root)
         // also enhance result / success containers if present
         document.querySelectorAll('.result-card, .success-card, .form-header-details').forEach((el) => {
-          try { enhanceVideoContainers(el) } catch {}
+          try { enhanceVideoContainers(el) } catch { /* non-critical */ }
         })
-      } catch {}
+      } catch { /* non-critical */ }
     }, 80)
     return () => clearTimeout(t)
   }, [form, currentPage, showResult])
@@ -800,7 +929,7 @@ export default function FormFillPage() {
                 )}
               </div>
               <div className="profile-popover-info">
-                <p className="profile-popover-name">{userProfile?.full_name || 'Pengguna'}</p>
+                <p className="profile-popover-name">{userProfile?.full_name || 'Pengguna Terdaftar'}</p>
                 <p className="profile-popover-email">{userProfile?.email || ''}</p>
               </div>
             </div>
@@ -829,8 +958,9 @@ export default function FormFillPage() {
   useEffect(() => {
     try {
       const raw = localStorage.getItem(`bm:${slug}`);
+      // eslint-disable-next-line react-hooks/set-state-in-effect
       setBookmarked(new Set(JSON.parse(raw || '[]')));
-    } catch { setBookmarked(new Set()); }
+    } catch { /* eslint-disable-next-line react-hooks/set-state-in-effect */ setBookmarked(new Set()); }
   }, [slug]);
 
   const toggleBookmark = useCallback((qId) => {
@@ -838,7 +968,7 @@ export default function FormFillPage() {
       const next = new Set(prev);
       if (next.has(qId)) next.delete(qId);
       else next.add(qId);
-      try { localStorage.setItem(`bm:${slug}`, JSON.stringify([...next])); } catch { }
+      try { localStorage.setItem(`bm:${slug}`, JSON.stringify([...next])); } catch { /* non-critical */ }
       return next;
     });
   }, [slug]);
@@ -916,7 +1046,8 @@ export default function FormFillPage() {
       case 'single_choice':
         return (
           <div className="options-list">
-            {(q.options || []).map((opt) => {
+            {(q.options || []).map((opt, optIdx) => {
+              const letter = optIdx < 26 ? String.fromCharCode(65 + optIdx) : optIdx + 1;
               const optClean = stripHtml(opt.label).trim();
               const ansClean = stripHtml(currentAnswer.answer_text || '').trim();
               const isSelected =
@@ -930,7 +1061,6 @@ export default function FormFillPage() {
                   title={isSelected ? 'Klik lagi untuk membatalkan pilihan ini' : 'Pilih opsi ini'}
                   onClick={() => {
                     if (isSelected) {
-                      // Klik 2x / klik opsi yang sudah terpilih -> batalkan pilihan
                       handleAnswerChange(q.id, {
                         answer_text: '',
                         answer_options: [],
@@ -943,7 +1073,9 @@ export default function FormFillPage() {
                     }
                   }}
                 >
-                  <div className="option-radio">{isSelected && <div className="option-radio-dot" />}</div>
+                  <div className={`option-letter-badge ${isSelected ? 'selected' : ''}`}>
+                    {letter}
+                  </div>
                   <OptionLabelWithVideo html={opt.label} />
                   {isSelected && (
                     <svg className="option-check-icon" fill="none" stroke="currentColor" viewBox="0 0 24 24">
@@ -1107,7 +1239,7 @@ export default function FormFillPage() {
   // Render Loading & Error States
   if (loading) {
     return (
-      <div className="form-fill-container" style={{ display: 'flex', alignItems: 'center', justifyContent: 'center' }}>
+      <div className="form-fill-container" style={{ display: 'flex', alignItems: 'center', justifyContent: 'center', ...ffThemeVars }}>
         <div className="ff-loading-wrap">
           <div className="ff-spinner" />
           <p>Memuat form...</p>
@@ -1125,7 +1257,7 @@ export default function FormFillPage() {
       errorMsg.toLowerCase().includes('tidak menerima');
 
     return (
-      <div className="form-fill-container" style={{ display: 'flex', alignItems: 'center', justifyContent: 'center', minHeight: '100vh', padding: '24px' }}>
+      <div className="form-fill-container" style={{ display: 'flex', alignItems: 'center', justifyContent: 'center', minHeight: '100vh', padding: '24px', ...ffThemeVars }}>
         <header className="form-fill-header" style={{ position: 'fixed', top: 0, left: 0, right: 0 }}>
           <div className="form-fill-logo-wrap" onClick={() => navigate('/dashboard')} style={{ cursor: 'pointer', display: 'flex', alignItems: 'center', gap: '10px' }} role="button" tabIndex={0} aria-label="Ke dashboard">
             <img src={logoForm4x} alt="Form4x logo" className="form-fill-logo-img" />
@@ -1177,11 +1309,134 @@ export default function FormFillPage() {
     );
   }
 
+  // Gerbang identitas — tampil tiap buka link, sebelum join tercipta.
+  if (showIdentityGate && form && !loading && !errorMsg) {
+    const gateInitial = (userProfile?.full_name || userProfile?.email || 'F').charAt(0).toUpperCase();
+    return (
+      <div className="form-fill-container ff-gate-page" style={ffThemeVars}>
+        <header className="form-fill-header ff-gate-header">
+          <div className="form-fill-logo-wrap" style={{ cursor: 'default', display: 'flex', alignItems: 'center', gap: '10px' }}>
+            <img src={logoForm4x} alt="Form4x logo" className="form-fill-logo-img" />
+            <h1 className="form-fill-logo">Form4x</h1>
+          </div>
+          <div className="form-fill-header-right">
+            <ThemeToggle />
+          </div>
+        </header>
+        <main className="ff-gate-wrap">
+          <div className="ff-gate-card">
+            <div className="ff-gate-card-header">
+              <div className="ff-gate-avatar-wrapper">
+                <div className="ff-gate-avatar">
+                  {userProfile?.avatar_url && !avatarError ? (
+                    <img src={userProfile.avatar_url} alt={userProfile.full_name || 'Profil'} onError={() => setAvatarError(true)} />
+                  ) : (
+                    <span>{gateInitial}</span>
+                  )}
+                </div>
+                <span className="ff-gate-status-dot" title="Akun Aktif" />
+              </div>
+              <div className="ff-gate-header-text">
+                <span className="ff-gate-kicker" dangerouslySetInnerHTML={richHtml(form?.title || 'Formulir')} />
+                <h2 className="ff-gate-title">Konfirmasi akun</h2>
+              </div>
+            </div>
+
+            <p className="ff-gate-desc">
+              Anda akan mengisi form <strong>{stripHtml(form?.title || 'ini')}</strong> menggunakan akun di bawah ini. Jawaban akan tercatat atas nama akun tersebut.
+            </p>
+
+            {userProfile ? (
+              <div className="ff-gate-account-box">
+                <div className="ff-gate-account-icon">
+                  <svg width="20" height="20" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                    <path strokeLinecap="round" strokeLinejoin="round" strokeWidth="2" d="M16 7a4 4 0 11-8 0 4 4 0 018 0zM12 14a7 7 0 00-7 7h14a7 7 0 00-7-7z" />
+                  </svg>
+                </div>
+                <div className="ff-gate-account-info">
+                  <span className="ff-gate-account-label">Mengisi sebagai</span>
+                  <span className="ff-gate-account-name" title={userProfile.full_name || userProfile.username || 'Pengguna'}>
+                    {userProfile.full_name || userProfile.username || 'Pengguna'}
+                  </span>
+                  {userProfile.email && (
+                    <span className="ff-gate-account-email" title={userProfile.email}>
+                      {userProfile.email}
+                    </span>
+                  )}
+                </div>
+              </div>
+            ) : (
+              <div className="ff-gate-account-box ff-gate-skel-box">
+                <div className="ff-gate-skel-avatar" />
+                <div className="ff-gate-skel-text">
+                  <div className="ff-gate-skel-line" style={{ width: 90 }} />
+                  <div className="ff-gate-skel-line short" style={{ width: 170 }} />
+                </div>
+              </div>
+            )}
+
+            <button
+              type="button"
+              className="ff-gate-primary"
+              onClick={doJoin}
+              disabled={!userProfile || joining}
+            >
+              {joining ? 'Membuka form…' : 'Lanjut isi form'}
+            </button>
+
+            <button
+              type="button"
+              className="ff-gate-secondary"
+              onClick={handleSwitchAccount}
+              disabled={joining}
+            >
+              Ganti akun
+            </button>
+
+            <div className="ff-gate-divider" />
+
+            <div className="ff-gate-footer-hint">
+              <svg width="15" height="15" fill="none" stroke="currentColor" viewBox="0 0 24 24" className="ff-gate-info-icon">
+                <path strokeLinecap="round" strokeLinejoin="round" strokeWidth="2" d="M13 16h-1v-4h-1m1-4h.01M21 12a9 9 0 11-18 0 9 9 0 0118 0z" />
+              </svg>
+              <span>Jawaban tercatat atas nama akun di atas — pastikan sudah benar sebelum melanjutkan.</span>
+            </div>
+          </div>
+        </main>
+      </div>
+    );
+  }
+
   // Halaman Hasil (responden lihat skor + rincian jawaban)
   if (showResult && result) {
+    const allAnswers = result.answers || [];
+    const correctCount = allAnswers.filter((a) => a.is_correct === true).length;
+    const wrongCount = allAnswers.filter((a) => a.is_correct === false).length;
+    const ungradedCount = allAnswers.filter((a) => a.is_correct === null || a.is_correct === undefined).length;
+
+    const filteredAnswers = allAnswers.filter((a) => {
+      if (resultFilter === 'correct') return a.is_correct === true;
+      if (resultFilter === 'wrong') return a.is_correct === false;
+      if (resultFilter === 'ungraded') return a.is_correct === null || a.is_correct === undefined;
+      return true;
+    });
+
+    const score = result.score_percent;
+    let gradePill = { text: 'Perlu Peningkatan 📚', color: '#ef4444', bg: 'rgba(239, 68, 68, 0.12)' };
+    if (score === 100) {
+      gradePill = { text: 'Sempurna! 🌟', color: '#10b981', bg: 'rgba(16, 185, 129, 0.15)' };
+    } else if (score >= 80) {
+      gradePill = { text: 'Luar Biasa! 🎉', color: '#059669', bg: 'rgba(5, 150, 105, 0.15)' };
+    } else if (score >= 70) {
+      gradePill = { text: 'Bagus (Lulus) 👍', color: '#2563eb', bg: 'rgba(37, 99, 235, 0.15)' };
+    }
+
+    const strokeDash = 264;
+    const strokeOffset = strokeDash - (strokeDash * (score || 0)) / 100;
+
     return (
-      <div className="form-fill-container">
-        <header className="form-fill-header">
+      <div className="form-fill-container" style={ffThemeVars}>
+        <header className="form-fill-header no-print">
           <div className="form-fill-logo-wrap" onClick={() => navigate('/dashboard')} style={{ cursor: 'pointer', display: 'flex', alignItems: 'center', gap: '10px' }} role="button" tabIndex={0} aria-label="Ke dashboard">
             <img src={logoForm4x} alt="Form4x logo" className="form-fill-logo-img" />
             <h1 className="form-fill-logo">Form4x</h1>
@@ -1200,80 +1455,327 @@ export default function FormFillPage() {
             </button>
           </div>
         </header>
+
         <main className="result-main">
           <div className="result-card">
-            <h2 className="result-title" dangerouslySetInnerHTML={richHtml(result.form_title)} />
-            <p className="result-subtitle">Hasil submission Anda</p>
+            {/* Header Hero */}
+            <div className="result-header-section">
+              <div className="result-header-text">
+                <h2 className="result-title" dangerouslySetInnerHTML={richHtml(result.form_title)} />
+                <p className="result-subtitle">Tinjauan Hasil Pengerjaan & Evaluasi Jawaban</p>
+                {result.submitted_at && (
+                  <p className="result-date">
+                    <svg width="14" height="14" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                      <path strokeLinecap="round" strokeLinejoin="round" strokeWidth="2" d="M8 7V3m8 4V3m-9 8h10M5 21h14a2 2 0 002-2V7a2 2 0 00-2-2H5a2 2 0 00-2 2v12a2 2 0 002 2z" />
+                    </svg>
+                    Selesai pada {formatDateFriendly(result.submitted_at)}
+                  </p>
+                )}
+              </div>
+            </div>
 
+            {/* Cheated Warning Banner */}
             {result.is_cheated && (
               <div className="cheated-banner">
-                <svg width="18" height="18" fill="none" viewBox="0 0 24 24" stroke="currentColor" strokeWidth={2}>
+                <svg width="20" height="20" fill="none" viewBox="0 0 24 24" stroke="currentColor" strokeWidth={2}>
                   <path strokeLinecap="round" strokeLinejoin="round" d="M12 9v2m0 4h.01m-6.938 4h13.856c1.54 0 2.502-1.667 1.732-3L13.732 4c-.77-1.333-2.694-1.333-3.464 0L3.34 16c-.77 1.333.192 3 1.732 3z" />
                 </svg>
-                Submission ini ditandai curang karena keluar dari mode full screen.
+                <div>
+                  <strong>Peringatan Integritas:</strong> Submission ini ditandai keluar dari mode full screen saat pengerjaan.
+                </div>
               </div>
             )}
 
-            {result.score_percent !== null ? (
-              <div className="score-card">
-                <div className={`score-ring ${result.is_cheated ? 'cheated' : ''}`}>
-                  <span className="score-value">{result.score_percent}%</span>
-                  <span className="score-label">Skor</span>
+            {/* Score Showcase */}
+            {score !== null ? (
+              <div className="score-card-modern">
+                <div className="score-hero-wrap">
+                  <div className="score-radial-container">
+                    <svg className="score-svg-ring" viewBox="0 0 100 100">
+                      <circle className="score-svg-bg" cx="50" cy="50" r="42" />
+                      <circle
+                        className="score-svg-progress"
+                        cx="50"
+                        cy="50"
+                        r="42"
+                        strokeDasharray={strokeDash}
+                        strokeDashoffset={strokeOffset}
+                        style={{ stroke: gradePill.color }}
+                      />
+                    </svg>
+                    <div className="score-radial-center">
+                      <span className="score-radial-num" style={{ color: gradePill.color }}>{score}%</span>
+                      <span className="score-radial-label">SKOR</span>
+                    </div>
+                  </div>
+
+                  <div className="score-hero-info">
+                    <span className="score-grade-badge" style={{ color: gradePill.color, background: gradePill.bg }}>
+                      {gradePill.text}
+                    </span>
+                    <h3 className="score-summary-heading">Evaluasi Skor Pengerjaan</h3>
+                    <p className="score-summary-desc">
+                      Anda berhasil menjawab <strong>{result.correct_count}</strong> dari total <strong>{result.total_graded}</strong> soal yang dinilai.
+                    </p>
+                  </div>
                 </div>
-                <div className="score-detail">
-                  <div className="score-stat correct">
-                    <span className="score-stat-num">{result.correct_count}</span>
-                    <span className="score-stat-label">Benar</span>
+
+                <div className="score-stat-grid">
+                  <div className="stat-tile stat-correct">
+                    <div className="stat-tile-icon">
+                      <svg width="20" height="20" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                        <path strokeLinecap="round" strokeLinejoin="round" strokeWidth="2.5" d="M5 13l4 4L19 7" />
+                      </svg>
+                    </div>
+                    <div className="stat-tile-data">
+                      <span className="stat-tile-num">{result.correct_count}</span>
+                      <span className="stat-tile-label">Jawaban Benar</span>
+                    </div>
                   </div>
-                  <div className="score-stat">
-                    <span className="score-stat-num">{result.total_graded - result.correct_count}</span>
-                    <span className="score-stat-label">Salah</span>
+
+                  <div className="stat-tile stat-wrong">
+                    <div className="stat-tile-icon">
+                      <svg width="20" height="20" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                        <path strokeLinecap="round" strokeLinejoin="round" strokeWidth="2.5" d="M6 18L18 6M6 6l12 12" />
+                      </svg>
+                    </div>
+                    <div className="stat-tile-data">
+                      <span className="stat-tile-num">{result.total_graded - result.correct_count}</span>
+                      <span className="stat-tile-label">Jawaban Salah</span>
+                    </div>
                   </div>
-                  <div className="score-stat">
-                    <span className="score-stat-num">{result.total_graded}</span>
-                    <span className="score-stat-label">Dinilai</span>
+
+                  <div className="stat-tile stat-graded">
+                    <div className="stat-tile-icon">
+                      <svg width="20" height="20" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                        <path strokeLinecap="round" strokeLinejoin="round" strokeWidth="2" d="M9 12l2 2 4-4m6 2a9 9 0 11-18 0 9 9 0 0118 0z" />
+                      </svg>
+                    </div>
+                    <div className="stat-tile-data">
+                      <span className="stat-tile-num">{result.total_graded}</span>
+                      <span className="stat-tile-label">Soal Dinilai</span>
+                    </div>
+                  </div>
+
+                  <div className="stat-tile stat-total">
+                    <div className="stat-tile-icon">
+                      <svg width="20" height="20" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                        <path strokeLinecap="round" strokeLinejoin="round" strokeWidth="2" d="M8.228 9c.549-1.165 2.03-2 3.772-2 2.21 0 4 1.343 4 3 0 1.4-1.278 2.575-3.006 2.907-.542.104-.994.54-.994 1.093m0 3h.01M21 12a9 9 0 11-18 0 9 9 0 0118 0z" />
+                      </svg>
+                    </div>
+                    <div className="stat-tile-data">
+                      <span className="stat-tile-num">{allAnswers.length}</span>
+                      <span className="stat-tile-label">Total Soal</span>
+                    </div>
                   </div>
                 </div>
               </div>
             ) : (
-              <p className="result-no-score">Form ini tidak memiliki kunci jawaban, jadi skor tidak dihitung.</p>
+              <div className="result-no-score-card">
+                <div className="result-no-score-icon">
+                  <svg width="28" height="28" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                    <path strokeLinecap="round" strokeLinejoin="round" strokeWidth="2" d="M9 12h6m-6 4h6m2 5H7a2 2 0 01-2-2V5a2 2 0 012-2h5.586a1 1 0 01.707.293l5.414 5.414a1 1 0 01.293.707V19a2 2 0 01-2 2z" />
+                  </svg>
+                </div>
+                <div>
+                  <h4 className="result-no-score-title">Formulir Tanpa Penilaian Otomatis</h4>
+                  <p className="result-no-score-desc">Formulir ini bertipe survei/kuisioner tanpa kunci jawaban. Tanggapan Anda telah tersimpan dengan aman.</p>
+                </div>
+              </div>
             )}
 
-            <div className="result-answers">
-              {result.answers.map((a, idx) => (
-                <div key={a.question_id} className="result-answer-item">
-                  <div className="result-answer-header">
-                    <span className="result-q-number">{idx + 1}.</span>
-                    <div className="result-q-label" dangerouslySetInnerHTML={richHtml(a.label)} />
-                    {a.is_correct !== null && a.is_correct !== undefined && (
-                      <span className={`result-badge ${a.is_correct ? 'correct' : 'wrong'}`}>
-                        {a.is_correct ? 'Benar' : 'Salah'}
-                      </span>
-                    )}
-                  </div>
-                  <div className="result-answer-body">
-                    <div>
-                      <span className="result-label">Jawaban Anda:</span>
-                      {a.user_answer ? (
-                        <span className={`result-answer-text ql-editor ${a.is_correct === false ? 'wrong' : ''}`} dangerouslySetInnerHTML={richHtml(a.user_answer)} />
-                      ) : (
-                        <span className="result-answer-text">(tidak dijawab)</span>
-                      )}
-                    </div>
-                    {a.correct_answer && (
-                      <div>
-                        <span className="result-label">Jawaban Benar:</span>
-                        <span className="result-answer-text correct ql-editor" dangerouslySetInnerHTML={richHtml(a.correct_answer)} />
-                      </div>
-                    )}
-                  </div>
-                </div>
-              ))}
+            {/* Filter Tabs */}
+            <div className="result-filter-toolbar no-print">
+              <div className="result-filter-tabs">
+                <button
+                  type="button"
+                  className={`result-filter-tab ${resultFilter === 'all' ? 'active' : ''}`}
+                  onClick={() => setResultFilter('all')}
+                >
+                  Semua ({allAnswers.length})
+                </button>
+                <button
+                  type="button"
+                  className={`result-filter-tab tab-correct ${resultFilter === 'correct' ? 'active' : ''}`}
+                  onClick={() => setResultFilter('correct')}
+                >
+                  <span className="dot dot-correct" />
+                  Benar ({correctCount})
+                </button>
+                <button
+                  type="button"
+                  className={`result-filter-tab tab-wrong ${resultFilter === 'wrong' ? 'active' : ''}`}
+                  onClick={() => setResultFilter('wrong')}
+                >
+                  <span className="dot dot-wrong" />
+                  Salah ({wrongCount})
+                </button>
+                {ungradedCount > 0 && (
+                  <button
+                    type="button"
+                    className={`result-filter-tab tab-ungraded ${resultFilter === 'ungraded' ? 'active' : ''}`}
+                    onClick={() => setResultFilter('ungraded')}
+                  >
+                    Tidak Dinilai ({ungradedCount})
+                  </button>
+                )}
+              </div>
             </div>
 
-            <button className="modal-btn-primary" onClick={() => navigate('/dashboard')}>
-              Kembali ke Dashboard
-            </button>
+            {/* Answers List */}
+            <div className="result-answers-container">
+              {filteredAnswers.length === 0 ? (
+                <div className="result-empty-filter">
+                  <svg width="40" height="40" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                    <path strokeLinecap="round" strokeLinejoin="round" strokeWidth="1.5" d="M3 4a1 1 0 011-1h16a1 1 0 011 1v2.586a1 1 0 01-.293.707l-6.414 6.414a1 1 0 00-.293.707V17l-4 4v-6.586a1 1 0 00-.293-.707L3.293 7.293A1 1 0 013 6.586V4z" />
+                  </svg>
+                  <p>Tidak ada soal pada kategori filter ini.</p>
+                </div>
+              ) : (
+                filteredAnswers.map((a) => {
+                  const originalIdx = allAnswers.findIndex((item) => item.question_id === a.question_id);
+                  const isCorrect = a.is_correct;
+                  const itemClass = isCorrect === true ? 'is-correct' : isCorrect === false ? 'is-wrong' : 'is-ungraded';
+                  const userAns = a.user_answer ? String(a.user_answer).trim() : '';
+                  const hasAnswer = userAns.length > 0;
+                  const isImg = isImgFileUrl(userAns);
+                  const isHttp = isHttpOrStatic(userAns);
+
+                  return (
+                    <div key={a.question_id} className={`result-answer-card ${itemClass}`}>
+                      <div className="result-card-accent-bar" />
+                      <div className="result-card-inner">
+                        {/* Header Row */}
+                        <div className="result-answer-top-bar">
+                          <span className="result-question-pill">Soal #{originalIdx + 1}</span>
+                          {isCorrect !== null && isCorrect !== undefined ? (
+                            <span className={`result-status-badge ${isCorrect ? 'badge-correct' : 'badge-wrong'}`}>
+                              {isCorrect ? (
+                                <>
+                                  <svg width="12" height="12" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                                    <path strokeLinecap="round" strokeLinejoin="round" strokeWidth="3" d="M5 13l4 4L19 7" />
+                                  </svg>
+                                  Benar
+                                </>
+                              ) : (
+                                <>
+                                  <svg width="12" height="12" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                                    <path strokeLinecap="round" strokeLinejoin="round" strokeWidth="3" d="M6 18L18 6M6 6l12 12" />
+                                  </svg>
+                                  Salah
+                                </>
+                              )}
+                            </span>
+                          ) : (
+                            <span className="result-status-badge badge-ungraded">Tidak Dinilai</span>
+                          )}
+                        </div>
+
+                        {/* Question Label */}
+                        <div className="result-question-prompt">
+                          <QuestionLabelWithAudio html={a.label} />
+                        </div>
+
+                        {/* Answer Details Comparison */}
+                        <div className="result-answer-boxes">
+                          {/* User Answer Box */}
+                          <div className={`result-box-user ${isCorrect === true ? 'box-correct' : isCorrect === false ? 'box-wrong' : 'box-ungraded'}`}>
+                            <div className="result-box-header">
+                              {isCorrect === true && (
+                                <svg width="14" height="14" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                                  <path strokeLinecap="round" strokeLinejoin="round" strokeWidth="2.5" d="M5 13l4 4L19 7" />
+                                </svg>
+                              )}
+                              {isCorrect === false && (
+                                <svg width="14" height="14" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                                  <path strokeLinecap="round" strokeLinejoin="round" strokeWidth="2.5" d="M6 18L18 6M6 6l12 12" />
+                                </svg>
+                              )}
+                              <span>
+                                {isCorrect === true
+                                  ? 'Jawaban Anda (Benar):'
+                                  : isCorrect === false
+                                  ? 'Jawaban Anda (Salah):'
+                                  : 'Jawaban Anda:'}
+                              </span>
+                            </div>
+                            <div className="result-box-content">
+                              {!hasAnswer ? (
+                                <span className="result-answer-empty">(Tidak dijawab / Dikosongkan)</span>
+                              ) : isImg ? (
+                                <div className="result-media-attachment">
+                                  <a href={normalizeFileUrl(userAns)} target="_blank" rel="noopener noreferrer" className="result-img-link" title="Klik untuk melihat ukuran penuh">
+                                    <img src={normalizeFileUrl(userAns)} alt="Jawaban berkas gambar" className="result-img-thumb" />
+                                    <span className="result-media-label">Lihat Gambar Penuh ↗</span>
+                                  </a>
+                                </div>
+                              ) : isHttp ? (
+                                <div className="result-file-attachment">
+                                  <a href={normalizeFileUrl(userAns)} target="_blank" rel="noopener noreferrer" className="result-file-link" title="Buka lampiran berkas">
+                                    <svg width="16" height="16" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                                      <path strokeLinecap="round" strokeLinejoin="round" strokeWidth="2" d="M12 10v6m0 0l-3-3m3 3l3-3m2 8H7a2 2 0 01-2-2V5a2 2 0 012-2h5.586a1 1 0 01.707.293l5.414 5.414a1 1 0 01.293.707V19a2 2 0 01-2 2z" />
+                                    </svg>
+                                    <span>Buka Berkas Lampiran ({getFileName(userAns)}) ↗</span>
+                                  </a>
+                                </div>
+                              ) : (
+                                <ResultAnswerText html={userAns} className={isCorrect === false ? 'ans-wrong' : isCorrect === true ? 'ans-correct' : ''} />
+                              )}
+                            </div>
+                          </div>
+
+                          {/* Correct Answer Box */}
+                          {a.correct_answer && (
+                            <div className="result-box-correct">
+                              <div className="result-box-header">
+                                <svg width="14" height="14" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                                  <path strokeLinecap="round" strokeLinejoin="round" strokeWidth="2" d="M15 7a2 2 0 012 2m4 0a6 6 0 01-7.743 5.743L11 17H9v2H7v2H4a1 1 0 01-1-1v-2.586a1 1 0 01.293-.707l5.964-5.964A6 6 0 1121 9z" />
+                                </svg>
+                                <span>Kunci Jawaban yang Benar:</span>
+                              </div>
+                              <div className="result-box-content">
+                                <ResultAnswerText html={a.correct_answer} className="ans-correct" />
+                              </div>
+                            </div>
+                          )}
+                        </div>
+                      </div>
+                    </div>
+                  );
+                })
+              )}
+            </div>
+
+            {/* Action Buttons Footer */}
+            <div className="result-actions-footer no-print">
+              <button
+                type="button"
+                className="result-btn-print"
+                onClick={() => window.print()}
+                title="Cetak atau simpan halaman ini sebagai PDF"
+              >
+                <svg width="18" height="18" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                  <path strokeLinecap="round" strokeLinejoin="round" strokeWidth="2" d="M17 17h2a2 2 0 002-2v-4a2 2 0 00-2-2H5a2 2 0 00-2 2v4a2 2 0 002 2h2m2 4h6a2 2 0 002-2v-4a2 2 0 00-2-2H9a2 2 0 00-2 2v4a2 2 0 002 2zm8-12V5a2 2 0 00-2-2H9a2 2 0 00-2 2v4h10z" />
+                </svg>
+                Cetak / Simpan PDF
+              </button>
+
+              <button
+                type="button"
+                className="result-btn-secondary"
+                onClick={() => setShowResult(false)}
+              >
+                Tinjau Ringkasan
+              </button>
+
+              <button
+                type="button"
+                className="result-btn-primary"
+                onClick={() => navigate('/dashboard')}
+              >
+                Kembali ke Dashboard
+              </button>
+            </div>
           </div>
         </main>
       </div>
@@ -1316,7 +1818,7 @@ export default function FormFillPage() {
   // Submitted Success View
   if (isSubmitted) {
     return (
-      <div className="form-fill-container success-page-container">
+      <div className="form-fill-container success-page-container" style={ffThemeVars}>
         <header className="form-fill-header">
           <div className="form-fill-logo-wrap" onClick={() => navigate('/dashboard')} style={{ cursor: 'pointer', display: 'flex', alignItems: 'center', gap: '10px' }} role="button" tabIndex={0} aria-label="Ke dashboard">
             <img src={logoForm4x} alt="Form4x logo" className="form-fill-logo-img" />
@@ -1407,7 +1909,7 @@ export default function FormFillPage() {
   const currentSectionAnswered = currentQuestions.filter((q) => isQuestionAnswered(q.id)).length;
 
   return (
-    <div className="form-fill-container">
+    <div className="form-fill-container" style={ffThemeVars}>
       {/* Header Bar */}
       <header className="form-fill-header">
         <div className="form-fill-logo-wrap" onClick={() => navigate('/dashboard')} style={{ cursor: 'pointer', display: 'flex', alignItems: 'center', gap: '10px' }} role="button" tabIndex={0} aria-label="Ke dashboard">
@@ -1556,25 +2058,88 @@ export default function FormFillPage() {
           style={{ zoom: zoomLevel / 100, '--q-scale': zoomLevel / 100 }}
           onClick={handleContentImageClick}
         >
-          {form?.banner_url && (
-            <div className="form-fill-banner">
-              <NgrokImage src={form.banner_url} alt="Banner form" className="form-fill-banner-img" />
-            </div>
-          )}
-          <div className="form-header-details">
-            <h2 className="form-title" dangerouslySetInnerHTML={richHtml(form?.title)} />
-            {form?.description && <FormDescriptionWithAudio html={form.description} />}
-          </div>
+          {/* Main Form Header Card */}
+          <div className="form-main-header-card">
+            {form?.banner_url && (
+              <div className="form-fill-banner">
+                <NgrokImage src={form.banner_url} alt="Banner form" className="form-fill-banner-img" />
+              </div>
+            )}
 
-          {/* Warning Banner */}
-          {form?.end_date && (
-            <div className="form-notice-banner">
-              <svg className="notice-icon" fill="none" stroke="currentColor" viewBox="0 0 24 24">
-                <path strokeLinecap="round" strokeLinejoin="round" strokeWidth="2" d="M12 9v2m0 4h.01m-6.938 4h13.856c1.54 0 2.502-1.667 1.732-3L13.732 4c-.77-1.333-2.694-1.333-3.464 0L3.34 16c-.77 1.333.192 3 1.732 3z" />
-              </svg>
-              <span>Form akan otomatis terkirim saat waktu habis</span>
+            <div className="form-header-body">
+              <h2 className="form-title" dangerouslySetInnerHTML={richHtml(form?.title)} />
+              {form?.description && <FormDescriptionWithAudio html={form.description} />}
+
+              {/* Information Schedule Box */}
+              <div className="form-schedule-card">
+                <div className="form-schedule-item">
+                  <div className="schedule-icon-box">
+                    <svg width="17" height="17" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                      <rect x="3" y="4" width="18" height="18" rx="2" ry="2" strokeWidth="2" />
+                      <line x1="16" y1="2" x2="16" y2="6" strokeWidth="2" strokeLinecap="round" />
+                      <line x1="8" y1="2" x2="8" y2="6" strokeWidth="2" strokeLinecap="round" />
+                      <line x1="3" y1="10" x2="21" y2="10" strokeWidth="2" />
+                    </svg>
+                  </div>
+                  <div className="schedule-info">
+                    <span className="schedule-label">Waktu Pengisian</span>
+                    <span className="schedule-val">
+                      {form?.start_date && form?.end_date
+                        ? `${formatDateFriendly(form.start_date)} — ${formatDateFriendly(form.end_date)}`
+                        : form?.start_date
+                        ? `Dibuka sejak ${formatDateFriendly(form.start_date)}`
+                        : form?.end_date
+                        ? `Batas s.d. ${formatDateFriendly(form.end_date)}`
+                        : form?.created_at
+                        ? `Aktif (Dibuat ${formatDateFriendly(form.created_at)})`
+                        : 'Terbuka untuk Umum'}
+                    </span>
+                  </div>
+                </div>
+
+                {(form?.time_limit || form?.duration_minutes || form?.settings?.duration) && (
+                  <div className="form-schedule-item">
+                    <div className="schedule-icon-box urgent">
+                      <svg width="17" height="17" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                        <circle cx="12" cy="12" r="9" strokeWidth="2" />
+                        <polyline points="12 6 12 12 16 14" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round" />
+                      </svg>
+                    </div>
+                    <div className="schedule-info">
+                      <span className="schedule-label">Durasi Waktu</span>
+                      <span className="schedule-val">
+                        {form.time_limit || form.duration_minutes || form.settings?.duration} Menit
+                      </span>
+                    </div>
+                  </div>
+                )}
+
+                <div className="form-schedule-item">
+                  <div className="schedule-icon-box accent">
+                    <svg width="17" height="17" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                      <path strokeLinecap="round" strokeLinejoin="round" strokeWidth="2" d="M9 5H7a2 2 0 00-2 2v12a2 2 0 002 2h10a2 2 0 002-2V7a2 2 0 00-2-2h-2M9 5a2 2 0 002 2h2a2 2 0 002-2M9 5a2 2 0 012-2h2a2 2 0 012 2" />
+                    </svg>
+                  </div>
+                  <div className="schedule-info">
+                    <span className="schedule-label">Jumlah Soal</span>
+                    <span className="schedule-val">
+                      {totalQuestions} Pertanyaan {totalPages > 1 ? `(${totalPages} Bagian)` : ''}
+                    </span>
+                  </div>
+                </div>
+              </div>
+
+              {/* Warning Banner */}
+              {form?.end_date && (
+                <div className="form-notice-banner">
+                  <svg className="notice-icon" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                    <path strokeLinecap="round" strokeLinejoin="round" strokeWidth="2" d="M12 9v2m0 4h.01m-6.938 4h13.856c1.54 0 2.502-1.667 1.732-3L13.732 4c-.77-1.333-2.694-1.333-3.464 0L3.34 16c-.77 1.333.192 3 1.732 3z" />
+                  </svg>
+                  <span>Form akan otomatis terkirim saat waktu habis</span>
+                </div>
+              )}
             </div>
-          )}
+          </div>
 
           {/* Section Header — compact */}
           {currentSection.pb && (
@@ -1605,13 +2170,16 @@ export default function FormFillPage() {
             const isReqError = q.is_required && validationErrors.has(q.id);
             return (
               <div key={q.id} className={`question-card ${isReqError ? 'required-error' : ''}`} id={`q-${q.id}`}>
-                <div className="question-card-header">
-                  <div className="question-label">
-                    <span className="question-number">{displayNumber}.</span>
-                    <QuestionLabelWithAudio html={q.label} />
+                {/* Question Topbar */}
+                <div className="question-card-topbar">
+                  <div className="question-number-badge">
+                    <span>{displayNumber}.</span>
                     {q.is_required && <span className="required-star" title="Wajib diisi">*</span>}
                   </div>
+
                   <div className="question-header-right">
+                    {points !== null && <span className="points-badge">{points} poin</span>}
+                    <span className="question-type-tag">{getTypeLabel(q.type)}</span>
                     <button
                       className={`q-bookmark-btn ${bookmarked.has(q.id) ? 'active' : ''}`}
                       onClick={() => toggleBookmark(q.id)}
@@ -1623,9 +2191,12 @@ export default function FormFillPage() {
                         <path d="M19 21l-7-5-7 5V5a2 2 0 012-2h10a2 2 0 012 2z" />
                       </svg>
                     </button>
-                    <span className="question-type-tag">{getTypeLabel(q.type)}</span>
-                    {points !== null && <span className="points-badge">{points} poin</span>}
                   </div>
+                </div>
+
+                {/* Question Prompt Label Row (100% Full Width) */}
+                <div className="question-label-row">
+                  <QuestionLabelWithAudio html={q.label} />
                 </div>
 
                 {/* Context Box if available (e.g. reading passage box from design mock) */}
@@ -1848,23 +2419,34 @@ export default function FormFillPage() {
   );
 }
 
-function FormDescriptionWithAudio({ html }) {
+const FormDescriptionWithAudio = memo(function FormDescriptionWithAudio({ html }) {
   const ref = useRef(null);
   useNgrokMediaFix(ref, html);
   useVideoEmbedFix(ref, html);
-  return <div ref={ref} className="form-description ql-editor" dangerouslySetInnerHTML={richHtml(html)} />;
-}
+  const innerHtml = useMemo(() => richHtml(html), [html]);
+  return <div ref={ref} className="form-description ql-editor" dangerouslySetInnerHTML={innerHtml} />;
+});
 
-function QuestionLabelWithAudio({ html }) {
+const QuestionLabelWithAudio = memo(function QuestionLabelWithAudio({ html }) {
   const ref = useRef(null);
   useNgrokMediaFix(ref, html);
   useVideoEmbedFix(ref, html);
-  return <div ref={ref} className="question-label-content ql-editor" dangerouslySetInnerHTML={richHtml(html)} />;
-}
+  const innerHtml = useMemo(() => richHtml(html), [html]);
+  return <div ref={ref} className="question-label-content ql-editor" dangerouslySetInnerHTML={innerHtml} />;
+});
 
-function OptionLabelWithVideo({ html }) {
+const OptionLabelWithVideo = memo(function OptionLabelWithVideo({ html }) {
   const ref = useRef(null);
   useVideoEmbedFix(ref, html);
   useNgrokMediaFix(ref, html);
-  return <span ref={ref} className="option-label-text ql-editor" dangerouslySetInnerHTML={richHtml(html)} />;
-}
+  const innerHtml = useMemo(() => richHtml(html), [html]);
+  return <div ref={ref} className="option-label-text ql-editor" dangerouslySetInnerHTML={innerHtml} />;
+});
+
+const ResultAnswerText = memo(function ResultAnswerText({ html, className = '' }) {
+  const ref = useRef(null);
+  useVideoEmbedFix(ref, html);
+  useNgrokMediaFix(ref, html);
+  const innerHtml = useMemo(() => richHtml(html), [html]);
+  return <div ref={ref} className={`result-answer-text ql-editor ${className}`} dangerouslySetInnerHTML={innerHtml} />;
+});

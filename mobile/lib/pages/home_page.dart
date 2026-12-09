@@ -19,6 +19,10 @@ import 'join_link_page.dart';
 import 'activity_page.dart';
 import 'scan_qr_page.dart';
 import 'profile_page.dart';
+import 'tentang_page.dart';
+import 'cara_pakai_page.dart';
+import '../theme/app_colors.dart';
+import '../widgets/ngrok_image.dart';
 
 // Part: widget tab Dashboard — Tahap 4a.
 // Sama-sama satu library, call-site tidak berubah.
@@ -39,9 +43,10 @@ class HomePage extends StatefulWidget {
   State<HomePage> createState() => _HomePageState();
 }
 
-class _HomePageState extends State<HomePage> {
+class _HomePageState extends State<HomePage> with WidgetsBindingObserver {
   int _selectedIndex = 0;
   String _fullName = 'User';
+  String? _avatarUrl;
 
   final TextEditingController _searchController = TextEditingController();
   final FocusNode _searchFocus = FocusNode();
@@ -61,6 +66,7 @@ class _HomePageState extends State<HomePage> {
   @override
   void initState() {
     super.initState();
+    WidgetsBinding.instance.addObserver(this);
     _refreshDashboard();
     _loadUserProfile();
     // FIX: Template tidak di-load otomatis saat refresh/app start.
@@ -68,16 +74,84 @@ class _HomePageState extends State<HomePage> {
     _searchController.addListener(_onSearchChanged);
   }
 
-  void _refreshDashboard() {
-    _recentFormsFuture = _fetchRecentForms();
-    _draftFormsFuture = _fetchDraftForms();
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    super.didChangeAppLifecycleState(state);
+    // Fail-closed saat kembali dari background (Case 4): sesi yang mati
+    // selagi app ditinggal (backend down / token dicabut) → force logout.
+    if (state == AppLifecycleState.resumed) _revalidateSession();
+  }
+
+  /// Validasi ulang sesi; false (alasan APAPUN) → keluar ke Login.
+  Future<void> _revalidateSession() async {
+    try {
+      final ok = await ApiService.hasValidSession();
+      if (!ok && mounted) await ApiService.forceLogout();
+    } catch (_) {
+      if (mounted) await ApiService.forceLogout();
+    }
+  }
+
+  Future<void> _refreshDashboard() async {
+    final recentCompleter = Completer<List<FormModel>>();
+    final draftCompleter = Completer<List<FormModel>>();
+
+    _recentFormsFuture = recentCompleter.future;
+    _draftFormsFuture = draftCompleter.future;
+
+    try {
+      final res = await ApiService.getMyForms();
+      if (res['success'] == true && res['data'] is List) {
+        final rawList = res['data'] as List;
+        final allForms = rawList
+            .whereType<Map>()
+            .map((e) => FormModel.fromJson(e))
+            .toList()
+          ..sort((a, b) => b.createdAt.compareTo(a.createdAt));
+
+        final recents = allForms.take(10).toList();
+        final drafts = allForms.where((f) => f.status == 'draft').toList();
+
+        recentCompleter.complete(recents);
+        draftCompleter.complete(drafts);
+      } else {
+        // Fail-closed (Case 3): sesi invalid (expired → hook global sudah
+        // menendang) atau backend tak terjangkau → JANGAN tampilkan
+        // dashboard kosong seolah anonim. Bersihkan + keluar ke Login.
+        final m = Map<String, dynamic>.from(res);
+        if (ApiService.isAuthInvalidResult(m) ||
+            ApiService.isConnectionFailureResult(m)) {
+          recentCompleter.complete([]);
+          draftCompleter.complete([]);
+          await ApiService.forceLogout();
+          return;
+        }
+        recentCompleter.complete([]);
+        draftCompleter.complete([]);
+      }
+    } catch (e) {
+      recentCompleter.complete([]);
+      draftCompleter.complete([]);
+    }
   }
 
   // Helper navigasi/refresh untuk extension display (home/dashboard_part.dart
   // & home/template_part.dart): setState HANYA di member State.
-  // Isi = pindahan verbatim tiap situs setState display.
-  void _refreshDashboardNow() {
-    setState(_refreshDashboard);
+  Future<void> _refreshDashboardNow() async {
+    // Panggil _refreshDashboard() terlebih dulu agar futures baru langsung
+    // ditugaskan sebelum setState memicu rebuild (bukan fire-and-forget di dalam
+    // setState closure yang tidak bisa di-await dari luar).
+    final refreshFuture = _refreshDashboard();
+    // setState setelah futures ter-assign agar FutureBuilder langsung mendapat
+    // referensi baru dan menampilkan loading indicator.
+    if (mounted) {
+      setState(() {});
+    }
+    // Tunggu sampai data benar-benar selesai dimuat sebelum menutup
+    // animasi RefreshIndicator.
+    try {
+      await refreshFuture;
+    } catch (_) {}
   }
 
   // "Lihat semua" → tab History (index 4 = HistoryPage di _buildBody).
@@ -88,8 +162,6 @@ class _HomePageState extends State<HomePage> {
   }
 
   // Helper tab untuk extension template (home/template_part.dart):
-  // setState HANYA di member State. Isi = pindahan verbatim.
-  // index 0 = Dashboard, 1 = Template (lihat _buildBody).
   void _goToDashboardTab() {
     setState(() {
       _selectedIndex = 0;
@@ -103,36 +175,10 @@ class _HomePageState extends State<HomePage> {
   }
 
   // Helper bottom-nav untuk extension shell (home/shell_part.dart):
-  // setState HANYA di member State. Isi = pindahan verbatim.
   void _selectNavTab(int index) {
     setState(() {
       _selectedIndex = index;
     });
-  }
-
-  Future<List<FormModel>> _fetchRecentForms() async {
-    final res = await ApiService.getMyForms();
-    if (res['success'] == true) {
-      final rawList = res['data'];
-      if (rawList is! List) return [];
-      var forms = rawList.map((e) => FormModel.fromJson(e as Map)).toList();
-      forms.sort((a, b) => b.createdAt.compareTo(a.createdAt));
-      if (forms.length > 10) forms = forms.sublist(0, 10);
-      return forms;
-    }
-    return [];
-  }
-
-  Future<List<FormModel>> _fetchDraftForms() async {
-    final res = await ApiService.getDraftForms();
-    if (res['success'] == true) {
-      final rawList = res['data'];
-      if (rawList is! List) return [];
-      final drafts = rawList.map((e) => FormModel.fromJson(e as Map)).toList();
-      drafts.sort((a, b) => b.createdAt.compareTo(a.createdAt));
-      return drafts;
-    }
-    return [];
   }
 
   Future<void> _openDraftEditor(String formId) async {
@@ -264,6 +310,8 @@ class _HomePageState extends State<HomePage> {
 
   @override
   void dispose() {
+    WidgetsBinding.instance.removeObserver(this);
+    _searchController.removeListener(_onSearchChanged);
     _searchController.dispose();
     _searchFocus.dispose();
     _debounce?.cancel();
@@ -312,7 +360,16 @@ class _HomePageState extends State<HomePage> {
     if (result['success'] == true && profile != null && mounted) {
       setState(() {
         _fullName = profile['full_name'] as String? ?? 'User';
+        _avatarUrl = profile['avatar_url'] as String?;
       });
+      return;
+    }
+    // Fail-closed: profil tak bisa dimuat karena sesi invalid / backend
+    // mati → keluar (401-expired sudah ditendang hook global; di sini
+    // tangani kegagalan koneksi).
+    final m = Map<String, dynamic>.from(result);
+    if (ApiService.isConnectionFailureResult(m) && mounted) {
+      await ApiService.forceLogout();
     }
   }
 
@@ -330,9 +387,15 @@ class _HomePageState extends State<HomePage> {
   // ─── AppBar ───────────────────────────────────────────────────────────────
 
   AppBar _buildAppBar() {
+    final isDark = Theme.of(context).brightness == Brightness.dark;
+    final appBarBg = isDark ? AppColors.darkBgCard : const Color(0xFF0B76D4);
+    final iconColor = isDark ? AppColors.darkTextPrimary : Colors.white;
+
     return AppBar(
-      backgroundColor: const Color(0xFF0B76D4),
-      foregroundColor: Colors.white,
+      backgroundColor: appBarBg,
+      foregroundColor: isDark ? AppColors.darkTextPrimary : Colors.white,
+      elevation: isDark ? 0 : 0.5,
+      surfaceTintColor: Colors.transparent,
       centerTitle: false,
       leading: GestureDetector(
         onTap: () {},
@@ -346,36 +409,39 @@ class _HomePageState extends State<HomePage> {
               width: 27,
               height: 27,
               fit: BoxFit.cover,
-              colorFilter: const ColorFilter.mode(
-                Colors.white,
+              colorFilter: ColorFilter.mode(
+                isDark ? AppColors.darkAccent : Colors.white,
                 BlendMode.srcIn,
               ),
             ),
           ),
         ),
       ),
-      title: const Column(
+      title: Column(
         crossAxisAlignment: CrossAxisAlignment.start,
         mainAxisSize: MainAxisSize.min,
         children: [
           Text(
             'Form4x',
             style: TextStyle(
-              color: Colors.white,
+              color: isDark ? AppColors.darkTextPrimary : Colors.white,
               fontSize: 20,
               fontWeight: FontWeight.bold,
             ),
           ),
           Text(
             'Tempat membuat Form terlengkap',
-            style: TextStyle(color: Colors.white70, fontSize: 11),
+            style: TextStyle(
+              color: isDark ? AppColors.darkTextSecondary : Colors.white70,
+              fontSize: 11,
+            ),
           ),
         ],
       ),
       actions: [
         Builder(
           builder: (context) => IconButton(
-            icon: const Icon(Icons.menu, color: Colors.white),
+            icon: Icon(Icons.menu, color: iconColor),
             onPressed: () => Scaffold.of(context).openEndDrawer(),
           ),
         ),
@@ -387,15 +453,31 @@ class _HomePageState extends State<HomePage> {
           child: TextField(
             controller: _searchController,
             focusNode: _searchFocus,
+            style: TextStyle(
+              fontSize: 14,
+              color: isDark ? AppColors.darkTextPrimary : Colors.black,
+            ),
+            cursorColor: isDark ? AppColors.darkAccent : Colors.black,
             decoration: InputDecoration(
               hintText: 'Cari formulir...',
-              hintStyle: const TextStyle(fontSize: 14, color: Colors.black38),
+              hintStyle: TextStyle(
+                fontSize: 14,
+                color: isDark ? AppColors.darkTextFaint : Colors.black45,
+              ),
               filled: true,
-              fillColor: Colors.white,
-              prefixIcon: const Icon(Icons.search, color: Colors.black38),
+              fillColor: isDark ? AppColors.darkBgInput : Colors.white,
+              prefixIcon: Icon(
+                Icons.search,
+                color: isDark ? AppColors.darkTextSecondary : Colors.black45,
+              ),
               suffixIcon: _searchController.text.isNotEmpty
                   ? IconButton(
-                      icon: const Icon(Icons.clear, color: Colors.black38),
+                      icon: Icon(
+                        Icons.clear,
+                        color: isDark
+                            ? AppColors.darkTextSecondary
+                            : Colors.black45,
+                      ),
                       onPressed: () {
                         _searchController.clear();
                         _searchFocus.unfocus();
@@ -405,7 +487,23 @@ class _HomePageState extends State<HomePage> {
               contentPadding: const EdgeInsets.symmetric(vertical: 10),
               border: OutlineInputBorder(
                 borderRadius: BorderRadius.circular(50),
-                borderSide: BorderSide.none,
+                borderSide: isDark
+                    ? const BorderSide(color: AppColors.darkBorder)
+                    : BorderSide.none,
+              ),
+              enabledBorder: OutlineInputBorder(
+                borderRadius: BorderRadius.circular(50),
+                borderSide: isDark
+                    ? const BorderSide(color: AppColors.darkBorder)
+                    : BorderSide.none,
+              ),
+              focusedBorder: OutlineInputBorder(
+                borderRadius: BorderRadius.circular(50),
+                borderSide: BorderSide(
+                  color:
+                      isDark ? AppColors.darkAccent : const Color(0xFF0B76D4),
+                  width: 1.5,
+                ),
               ),
             ),
           ),
@@ -413,6 +511,7 @@ class _HomePageState extends State<HomePage> {
       ),
     );
   }
+
 
   // ─── Bottom Navigation ────────────────────────────────────────────────────
 

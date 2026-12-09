@@ -11,26 +11,12 @@ part of '../formmakerpage.dart';
 
 extension _FormMakerSave on _FormMakerPageState {
   Map<String, dynamic> _buildPublishSettings() {
-    // Fix: sesuaikan dengan web â€” hanya kirim start/end_date jika Form Timer benar-benar butuh window
-    // Jika Enable Timer OFF atau mode 'Start when respondent opens' (per-responden, bukan window global) â†’ jangan kirim window
-    // Ini yang sebelumnya bikin publish langsung 403 'Form belum dibuka' karena start_date = now future + naive WIB mismatch
-    DateTime? startDate;
-    DateTime? endDate;
-    final isPerRespondent =
-        _timerMode == 'Start when respondent opens the form';
-    if (!_enableTimer || isPerRespondent) {
-      startDate = null;
-      endDate = null;
-    } else {
-      // Start at specific date and time â†’ window global.
-      // Backend mengharapkan format waktu LOKAL (WIB) tanpa zona (seperti datetime-local di web).
-      // Kurangi 5 menit (bukan 60s) untuk mencegah error "Form belum dibuka" jika jam HP lebih cepat dari server.
-      startDate =
-          _startDate ?? DateTime.now().subtract(const Duration(minutes: 5));
-      endDate = _endDate ?? startDate.add(_getDurationValueAsDuration());
-    }
+    // Parity dengan web: kirim start_date dan end_date dalam format ISO waktu lokal
+    // (sesuai ekspektasi backend dan input datetime-local web).
+    final startStr = _startDate?.toIso8601String().substring(0, 19);
+    final endStr = _endDate?.toIso8601String().substring(0, 19);
 
-    // Batas respons: 1 kali / tanpa batas / kustom (>= 2) â€” seperti web.
+    // Batas respons: 1 kali / tanpa batas / kustom (>= 2) — seperti web.
     int maxSub;
     switch (_submissionLimit) {
       case 'unlimited':
@@ -55,9 +41,11 @@ extension _FormMakerSave on _FormMakerPageState {
       'shuffle_questions': _shuffleQuestions,
       'shuffle_options': _shuffleOptions,
       'use_join_token': _useJoinToken,
-      // Kirim waktu lokal tanpa Z, sesuai ekspektasi backend (seperti datetime-local)
-      'start_date': startDate?.toIso8601String(),
-      'end_date': endDate?.toIso8601String(),
+      'start_date': startStr,
+      'end_date': endStr,
+      // Tema hanya dikirim bila user mengubahnya di sesi ini (parity web:
+      // null = default; tanpa flag ini reset ke default takkan terkirim).
+      if (_themeTouched) 'theme': _themeAccent == null ? null : {'accent': _themeAccent},
     };
   }
 
@@ -270,6 +258,72 @@ extension _FormMakerSave on _FormMakerPageState {
     }
   }
 
+  /// Simpan SEMUA pengaturan tab Setelan ke server (tombol "Simpan
+  /// Pengaturan" di paling bawah tab). Mengirim PATCH TANPA questions
+  /// sehingga tidak pernah kena 409 soal-terkunci — mencakup status,
+  /// fullscreen, join token, timer, batas respons, dan izin lihat hasil.
+  /// Tanpa ini, toggle seperti "Responden dapat melihat hasil" tidak
+  /// tersimpan dan responden tetap tidak bisa membuka hasil.
+  Future<void> _saveSettingsOnly() async {
+    final formId = _draftFormId;
+    if (formId == null || formId.isEmpty) {
+      if (!mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(
+          content: Text(
+            'Simpan sebagai draft dulu, lalu simpan pengaturan.',
+          ),
+        ),
+      );
+      return;
+    }
+    if (_builderState.isSaving || _isSavingSettings) return;
+    FocusScope.of(context).unfocus();
+    _markSavingSettings(true);
+    try {
+      _syncTitleFromPage();
+      final titleHtml = _builderState.formTitle.trim().isNotEmpty
+          ? _builderState.formTitle
+          : 'Form Tanpa Judul';
+      final descriptionHtml = _builderState.formDescription.trim();
+      final res = await ApiService.updateForm(formId, {
+        'title': titleHtml,
+        'description': descriptionHtml,
+        'banner_url': _builderState.bannerUrl,
+        ..._buildPublishSettings(),
+      });
+      if (!mounted) return;
+      if (res['success'] == true) {
+        if (res['data'] is Map) {
+          _syncSettingsFromServer(
+              Map<String, dynamic>.from(res['data'] as Map));
+        }
+        ScaffoldMessenger.of(context).showSnackBar(
+          const SnackBar(
+            content: Text('Pengaturan berhasil disimpan.'),
+          ),
+        );
+      } else {
+        final m = Map<String, dynamic>.from(res as Map);
+        if (ApiService.isAuthInvalidResult(m) ||
+            ApiService.isConnectionFailureResult(m)) {
+          await ApiService.forceLogout();
+          return;
+        }
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(
+            content: Text(
+              res['message']?.toString() ?? 'Gagal menyimpan pengaturan',
+            ),
+            backgroundColor: Colors.red,
+          ),
+        );
+      }
+    } finally {
+      if (mounted) _markSavingSettings(false);
+    }
+  }
+
   Future<void> _saveDraft() async {
     if (_builderState.isSaving) return;
     final res = await _saveForm(publish: false);
@@ -376,17 +430,79 @@ extension _FormMakerSave on _FormMakerPageState {
         : 'Form Tanpa Judul';
     final descriptionHtml = _builderState.formDescription.trim();
     final questionsPayload = _builderState.buildApiPayload();
+    
+    // Build template settings (same as form settings)
+    final startStr = _startDate?.toIso8601String().substring(0, 19);
+    final endStr = _endDate?.toIso8601String().substring(0, 19);
+    int maxSub;
+    switch (_submissionLimit) {
+      case 'unlimited':
+        maxSub = 0;
+        break;
+      case 'custom':
+        final n = int.tryParse(_customSubLimitCtrl.text.trim()) ?? 1;
+        maxSub = n >= 2 ? n : 1;
+        break;
+      case 'once':
+      default:
+        maxSub = 1;
+    }
 
     _markSaving();
 
-    final payload = {
-      'title': titleHtml,
-      'description': descriptionHtml,
-      'banner_url': _builderState.bannerUrl,
-      'questions': questionsPayload,
+    // Untuk Save as Template, tema SELALU dikirim (bukan hanya saat _themeTouched).
+    // Saat membuat template baru, semua settings form — termasuk tema — harus disalin.
+    final Map<String, dynamic>? themePayload =
+        _themeAccent != null ? {'accent': _themeAccent} : null;
+
+    final Map<String, dynamic> formSettings = {
+      'accept_responses': _acceptResponses,
+      'allow_see_result': _correctAnswers,
+      'max_submissions': maxSub,
+      'require_fullscreen': _requireFullscreen,
+      'reveal_answers': _revealAnswers,
+      'shuffle_questions': _shuffleQuestions,
+      'shuffle_options': _shuffleOptions,
+      'use_join_token': _useJoinToken,
+      'start_date': startStr,
+      'end_date': endStr,
+      'theme': themePayload,
     };
 
-    final String? targetId = _draftTemplateId ?? widget.initialTemplate?.id;
+    // Dual-layer persistence: embed settings ke descriptionHtml dan questions[0]
+    // agar kompatibel 100% dengan backend lama maupun baru.
+    final embeddedDescriptionHtml =
+        FormSettingsMeta.embedMetaHtml(descriptionHtml, formSettings);
+
+    if (questionsPayload.isNotEmpty) {
+      final firstQ = Map<String, dynamic>.from(questionsPayload.first);
+      final qSettings = Map<String, dynamic>.from(
+        (firstQ['settings'] as Map?) ?? {},
+      );
+      qSettings['__form_settings__'] = formSettings;
+      firstQ['settings'] = qSettings;
+      questionsPayload[0] = firstQ;
+    }
+
+    final payload = {
+      'title': titleHtml,
+      'description': embeddedDescriptionHtml,
+      'banner_url': _builderState.bannerUrl,
+      'questions': questionsPayload,
+      'accept_responses': _acceptResponses,
+      'allow_see_result': _correctAnswers,
+      'max_submissions': maxSub,
+      'require_fullscreen': _requireFullscreen,
+      'reveal_answers': _revealAnswers,
+      'shuffle_questions': _shuffleQuestions,
+      'shuffle_options': _shuffleOptions,
+      'use_join_token': _useJoinToken,
+      'start_date': startStr,
+      'end_date': endStr,
+      'theme': themePayload,
+    };
+
+    final String? targetId = _draftTemplateId;
     final res = targetId != null
         ? await ApiService.updateTemplate(targetId, payload)
         : await ApiService.createTemplate(payload);
@@ -394,23 +510,55 @@ extension _FormMakerSave on _FormMakerPageState {
     _markSavingDone();
 
     if (res['success'] == true) {
-      if (_draftTemplateId == null && widget.initialTemplate?.id == null) {
-        final data = res['data'];
-        if (data is Map && data['id'] != null) {
-          _draftTemplateId = data['id'].toString();
-        }
+      final data = res['data'];
+      String? newTplId = _draftTemplateId;
+      if (newTplId == null && data is Map && data['id'] != null) {
+        newTplId = data['id'].toString();
+        _draftTemplateId = newTplId;
       }
-      Navigator.pop(
-        context,
-        FormMakerResult(
-          template: FormTemplate(
-            title: QuillHtml.htmlToPlainText(titleHtml),
-            subtitle: 'Baru saja disimpan',
-            id: _draftTemplateId ?? widget.initialTemplate?.id,
-            questionsJson: questionsPayload,
-          ),
-        ),
+
+      final createdTemplate = FormTemplate(
+        title: QuillHtml.htmlToPlainText(titleHtml),
+        subtitle: 'Baru saja disimpan',
+        id: newTplId,
+        bannerUrl: _builderState.bannerUrl,
+        questionsJson: questionsPayload,
+        acceptResponses: _acceptResponses,
+        allowSeeResult: _correctAnswers,
+        maxSubmissions: maxSub,
+        requireFullscreen: _requireFullscreen,
+        revealAnswers: _revealAnswers,
+        shuffleQuestions: _shuffleQuestions,
+        shuffleOptions: _shuffleOptions,
+        useJoinToken: _useJoinToken,
+        startDate: _startDate,
+        endDate: _endDate,
+        theme: themePayload,
       );
+
+      // Jika user sedang mengedit Form atau baru membuat Form:
+      // Jangan kick user keluar! Berikan feedback sukses dan simpan form jika sedang edit.
+      if (widget.initialTemplate == null) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(
+            content: Text(
+              'Template "${createdTemplate.plainTitle}" berhasil disimpan!',
+            ),
+            backgroundColor: const Color(0xFF059669),
+            duration: const Duration(seconds: 4),
+          ),
+        );
+        // Jika sedang mengedit form yang sudah ada, simpan juga ke form agar tidak kembali ke default
+        if (_draftFormId != null) {
+          _saveChanges();
+        }
+      } else {
+        // Jika user memang membuka FormMaker dari Template, kembali ke list template
+        Navigator.pop(
+          context,
+          FormMakerResult(template: createdTemplate),
+        );
+      }
     } else {
       final msg = res['message']?.toString() ?? 'Unknown error';
       final hint = _networkHint(msg);
@@ -528,58 +676,47 @@ extension _FormMakerSave on _FormMakerPageState {
       );
     }
 
-    // FIX: jangan asal force-unwrap â€” kalau _draftFormId belum ke-set (mis. data
-    // response tak punya id), ambil dari res supaya tidak null-crash.
+    // FIX "Form tidak ditemukan": _saveForm(publish:true) sudah mengirim
+    // status:'published' ke backend (via createForm atau updateForm). Memanggil
+    // ApiService.publishForm lagi adalah REDUNDANT dan menyebabkan 404
+    // jika ada race condition DB atau formId tidak ter-set dengan benar.
+    // Alur diperbaiki: ambil formId dari _draftFormId atau res['data']['id'],
+    // lalu langsung generate QR tanpa double-call ke publishForm.
     var formId = _draftFormId;
-    if (formId == null) {
+    if (formId == null || formId.isEmpty) {
       final data = res['data'];
       if (data is Map && data['id'] != null) {
         _draftFormId = data['id'].toString();
         formId = _draftFormId;
       }
     }
-    if (formId == null) {
+    if (formId == null || formId.isEmpty) {
       if (mounted) {
         ScaffoldMessenger.of(context).showSnackBar(
           const SnackBar(
-            content: Text('Gagal publish form: tidak ada id form'),
+            content: Text('Gagal publish form: id form tidak ditemukan'),
             backgroundColor: Colors.red,
           ),
         );
       }
       return;
     }
-    _markSaving();
 
+    // Form sudah dipublish oleh _saveForm (status:'published' sudah terkirim).
+    // Langsung generate QR tanpa memanggil publishForm lagi.
     final titlePlain = QuillHtml.htmlToPlainText(
       _builderState.formTitle.trim().isNotEmpty
           ? _builderState.formTitle
           : 'Form Tanpa Judul',
     );
 
-    // FIX Bug 17-18: createForm selalu draft, maka publish via endpoint khusus.
-    // Pastikan benar-benar published (jangan lanjut generate QR kalau gagal).
-    final pubRes = await ApiService.publishForm(formId);
-    if (pubRes['success'] != true) {
-      _markSavingDone();
-      if (mounted) {
-        ScaffoldMessenger.of(context).showSnackBar(
-          SnackBar(
-            content: Text(
-              'Gagal publish form: ${pubRes['message'] ?? 'terjadi kesalahan'}',
-            ),
-          ),
-        );
-      }
-      return;
-    }
-
+    _markSaving();
     final qrRes = await ApiService.generateQrCode(formId);
 
     if (qrRes['success'] == true && qrRes['data'] is Map) {
       final qrData = Map<String, dynamic>.from(qrRes['data'] as Map);
       var shareLink = qrData['share_link'] as String;
-      // Paksa link publik selalu menunjuk ke frontend yang dideploy (Vercel),
+      // Paksa link publik selalu menunjuk ke frontend yang dideploy (Vercel/formax-seven.vercel.app),
       // bukan localhost yang mungkin di-set di env backend.
       shareLink = ApiService.publicFormLink(shareLink);
       String qrUrl = qrData['qr_code_url'] as String;

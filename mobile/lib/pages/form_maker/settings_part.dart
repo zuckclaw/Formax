@@ -19,16 +19,20 @@ extension _FormMakerSettings on _FormMakerPageState {
     _correctAnswers = map['allow_see_result'] as bool? ?? false;
     _revealAnswers =
         _correctAnswers && (map['reveal_answers'] as bool? ?? false);
-    _useJoinToken = map['join_token']?.toString().isNotEmpty ?? false;
+    _useJoinToken = (map['use_join_token'] == true) ||
+        (map['join_token']?.toString().isNotEmpty ?? false);
     _shuffleQuestions = map['shuffle_questions'] as bool? ?? false;
     _shuffleOptions = map['shuffle_options'] as bool? ?? false;
+    // Tema: baca apa adanya (null = default), tandai belum disentuh agar
+    // save berikutnya tidak menimpa tema yang dipasang dari web.
+    _themeAccent = normalizeFormAccent(map['theme']);
+    _themeTouched = false;
     _startDate = _parseDate(map['start_date']);
     _endDate = _parseDate(map['end_date']);
-    if (_startDate != null || _endDate != null) {
-      _timerMode = 'Start at a specific date and time';
-    }
-    final maxSub = map['max_submissions'];
-    if (maxSub is int) {
+    final int? maxSub = (map['max_submissions'] is int)
+        ? map['max_submissions'] as int
+        : int.tryParse('${map['max_submissions']}');
+    if (maxSub != null) {
       if (maxSub == 1) {
         _submissionLimit = 'once';
       } else if (maxSub == 0) {
@@ -71,6 +75,10 @@ extension _FormMakerSettings on _FormMakerPageState {
     _applyTimerDate(start, value);
   }
 
+  void _clearTimerDate({required bool start}) {
+    _applyTimerDate(start, null);
+  }
+
   String _formatTimerDate(DateTime? value) {
     if (value == null) return 'Pilih tanggal dan waktu';
     final day = value.day.toString().padLeft(2, '0');
@@ -80,36 +88,7 @@ extension _FormMakerSettings on _FormMakerPageState {
     return '$day/$month/${value.year} $hour:$minute';
   }
 
-  int _getDurationValue() {
-    final raw = _durationCtrl.text.trim();
-    final parsed = int.tryParse(raw);
-    if (parsed != null) return parsed;
-    final numMatch = RegExp(r'\d+').firstMatch(raw);
-    final value = int.tryParse(numMatch?.group(0) ?? '1') ?? 1;
-    return value < 1 ? 1 : value;
-  }
 
-  Duration _getDurationValueAsDuration() {
-    final value = _getDurationValue();
-    switch (_durationUnit) {
-      case 'detik':
-        return Duration(seconds: value);
-      case 'menit':
-        return Duration(minutes: value);
-      case 'jam':
-        return Duration(hours: value);
-      case 'bulan':
-        return Duration(days: value * 30);
-      case 'tahun':
-        return Duration(days: value * 365);
-      case 'hari':
-      default:
-        return Duration(days: value);
-    }
-  }
-
-  String get _durationDisplayText =>
-      '${_durationCtrl.text.trim()} $_durationUnit';
 
   String _networkHint(String msg) {
     return msg.contains('SocketException') ||
